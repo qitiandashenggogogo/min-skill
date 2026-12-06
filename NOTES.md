@@ -2,6 +2,12 @@
 
 <!-- 新记录插在这一行下面 -->
 
+## 2026-12-06 9:16 竖屏实片验证：finish.py compare 高度舍入失配
+
+- **问题描述**：TikTok 9:16 实片工程配置 `size: [640, 1152]`（32 倍数）与 `out_size: [1080, 1920]` 时，执行 `finish.py compare` 报 `Input 1 height 1706 does not match input 0 height 1728`，`hstack` 滤镜初始化失败并留下 0 字节空文件。
+- **原因分析**：`640/1152`（0.5556）与 `1080/1920`（0.5625）存在 1.2% 宽高比舍入差，`do_compare()` 原先对 `ref.mp4` 和 `out` 成片均使用 `scale={pw}:-2` 自动推算高度，导致左屏 1728px 与右屏 1706px 不一致。
+- **解决方案**：在 `finish.py` 的 `do_compare()` 中按成片输出比例预计算统一偶数高度 `ph = round(pw * OH / OW / 2) * 2`，将 `ref`、深度图与成片全部显式 `scale={pw}:{ph}:flags=lanczos` 后再 `hstack`，实片验证产出 `1920×1706` 对照视频通过，22 项回归测试全绿。
+
 ## 2026-12-06 video-remake 二改会审与落地踩坑
 
 - **问题描述**：

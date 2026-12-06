@@ -95,16 +95,17 @@ def do_compare():
     used = bool((engine(need=False) or {}).get("control"))                      # 生成时白模有没有当控制用：没用的话放在中间会让人误会
     three = (ROOT / "ctrl/depth.mp4").exists() and (flag("--depth") or (used and not flag("--no-depth")))
     pw = 640 if three else 960
-    ins = ["-i", ROOT / "ref/ref.mp4"]; parts = [f"[0:v]{cutv}scale={pw}:-2[a]"]; n = 2
-    if three: ins += ["-i", ROOT / "ctrl/depth.mp4"]; parts.append(f"[1:v]{cutv}scale={pw}:-2[b]"); n = 3
-    ins += ["-i", fin]; parts.append(f"[{n - 1}:v]scale={pw}:-2[c]")
+    ph = round(pw * OH / OW / 2) * 2
+    ins = ["-i", ROOT / "ref/ref.mp4"]; parts = [f"[0:v]{cutv}scale={pw}:{ph}:flags=lanczos[a]"]; n = 2
+    if three: ins += ["-i", ROOT / "ctrl/depth.mp4"]; parts.append(f"[1:v]{cutv}scale={pw}:{ph}:flags=lanczos[b]"); n = 3
+    ins += ["-i", fin]; parts.append(f"[{n - 1}:v]scale={pw}:{ph}:flags=lanczos[c]")
     labels = [x.strip() for x in opt("--labels", "").split(",") if x.strip()]      # --labels "原片,成片"：每一屏左上角打一个标记
     if labels and len(labels) != n: sys.exit(f"--labels 要 {n} 个，用逗号隔开（现在是 {len(labels)} 个）")
     parts.append(("[a][b][c]" if n == 3 else "[a][c]") + f"hstack=inputs={n}[v{'0' if labels else ''}]")
     if labels:
         from PIL import Image, ImageDraw
         from common import font
-        ph = round(pw * H / W / 2) * 2; L = Image.new("RGBA", (pw * n, ph), (0, 0, 0, 0)); d = ImageDraw.Draw(L); f = font(round(pw / 24))
+        L = Image.new("RGBA", (pw * n, ph), (0, 0, 0, 0)); d = ImageDraw.Draw(L); f = font(round(pw / 24))
         for i, t in enumerate(labels):
             x0, y0, x1, y1 = d.textbbox((0, 0), t, font=f); px, py, m = round(pw / 60), round(pw / 100), round(pw / 40)
             d.rounded_rectangle((i * pw + m, m, i * pw + m + (x1 - x0) + 2 * px, m + (y1 - y0) + 2 * py), radius=py, fill=(0, 0, 0, 170))
