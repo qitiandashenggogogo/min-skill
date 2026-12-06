@@ -28,7 +28,7 @@ description: 「videoRemake / 视频翻拍」：给一段有权使用的视频�
 - **外部平台上传 & 付费双重确认 Gate**：开跑前必须列清「几段、共多少秒、接收平台、预估积分/CU、是否含真人/未公开素材」，经用户明确批准后再上传和提交：
   - **Pika MCP**：先上传拿远端 URI，先不传 `max_credits` 拿报价等批准；首尾帧（`image_url` + `end_image_url`）与 `image_urls`/`video_urls` 互斥，绝不混传。
   - **Renoise MCP**：严格按 `upload_files` → `estimate_cost`（等批准）→ `create_tasks` → `wait_tasks` → `download_results`。
-  - **Google Flow (`flow-mcp`)**：连续生成串行间隔 30–90 秒防风控；**遇到风控停下报告，绝不静默自动切付费通道**；Veo 成片可按需用无损去水印工具（如 `gwt --veo`）处理后再对齐，勿裁边。
+  - **Google Flow (`flow-mcp`)**：连续生成串行间隔 30–90 秒防风控；**遇到风控停下报告，绝不静默自动切付费通道**；视频提交一律用 `wait=false` + `flow_get_video_status` 异步轮询防 60s MCP 超时（当前账号若 `veo-3.1-fast` 报 `PUBLIC_ERROR_MODEL_ACCESS_DENIED`，直接用 `omni-1.2-flash` 喂首尾双关键帧参考，实测可无缝衔接）；`flow_generate_image` 带参考图偶发超宿主 60s MCP 客户端超时（后端 `flow-mcp` 默认 90s），可直调本机 `http://127.0.0.1:8765/mcp`（超时设 180s）；Veo 成片可按需用无损去水印工具（如 `gwt --veo`）处理后再对齐，勿裁边。
   - **Colab H3 (`colab-h3`)**：先 `gen.py run --dry-run` 预检，向用户报数获批后再传 `--confirm-boot` 一次性开机跑整批；结束后核实 `colab sessions` 清零。
 - **凭据不进仓库与配置回显**：机器地址、调度脚本路径写进 `~/.config/video-remake/config.json`（权限 600）；API 密钥只放独立 `chmod 600` 的 `env_file`，不进 `config.json` 与仓库。
 - **成片物理严审**：交付前必须原生看成片，并对人物/手部/布料物理交互段做慢放检查，不拿提示词文本当验收依据。
@@ -57,7 +57,7 @@ description: 「videoRemake / 视频翻拍」：给一段有权使用的视频�
 |---|---|---|---|
 | 定妆图 / 角色三视图 | `flow_generate_image`（2K）或 `pika.character_creator` | `codex` / `renoise` | 写回 `cast/<id>.png` |
 | 关键帧重绘 | `flow_generate_image`（原生比例） | `pika.edit_image` / `codex` / `renoise` | 写回 `keys/raw/fNNNN.png` 后跑 `art.py ingest` |
-| 首尾帧视频段 | `flow_generate_video`（`veo-3.1-fast` 传 2 图首尾帧，或 `omni-1.2-flash` 3–15s 硬切段） | `pika.create_video` / `renoise` | 显式传 `aspect_ratio`（如 `"9:16"`），严禁依赖默认 `16:9`；每段记录写入 `gen/pack/routes.json` |
+| 首尾帧视频段 | `flow_generate_video`（优先 `omni-1.2-flash` 3–15s 喂首尾双帧 + `wait=false`；有权限时可选 `veo-3.1-fast`） | `pika.create_video` / `renoise` | 显式传 `aspect_ratio`（如 `"9:16"`），严禁依赖默认 `16:9`；每段记录写入 `gen/pack/routes.json` |
 | H3 长镜批量段 | `colab-h3`（整批 `--confirm-boot`） | 本地 `h3` | 审片返工攒齐多段再补跑，避免逐段开关机烧 CU |
 
 定了以后 `python3 $S/gen.py which` 会说这种方式**吃不吃控制视频和段内锚点**——它决定第 3 步怎么分段。`doctor.py --engine <名字>` 细查这一种。
