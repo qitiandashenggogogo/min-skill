@@ -26,12 +26,27 @@ for mod, pip in (("PIL", "pillow"), ("numpy", "numpy")):
     try: __import__(mod); line(True, pip)
     except ImportError: line(False, pip, f"pip3 install {pip}")
 line(sys.version_info >= (3, 10), f"Python {sys.version.split()[0]}", "要 3.10 以上")
-line(bool(shutil.which("codex")), "Codex CLI（出图）", "装并登录 https://github.com/openai/codex")
+free_gb = shutil.disk_usage(Path.cwd()).free / (1024 ** 3)
+min_gb = float(os.environ.get("VIDEO_REMAKE_MIN_DISK_GB", "20.0"))
+if free_gb < min_gb and (os.environ.get("VIDEO_REMAKE_ALLOW_LOW_DISK") == "1" or "--allow-low-disk" in sys.argv):
+    print(f"  ! 磁盘可用空间 {free_gb:.1f} GiB（低于 {min_gb:.0f} GiB 红线，已显式放行）")
+else:
+    line(free_gb >= min_gb, f"磁盘可用空间 {free_gb:.1f} GiB", f"低于 {min_gb:.0f} GiB 红线，请先清理或改到外置盘建工程")
 
 from common import config, config_path, engine, load, opt, BUILTIN_ENGINES
 
-c = config(); h = c.get("h3", {}); custom = c.get("engines", {})
+c = config(); h = c.get("h3", {}); ch = c.get("colab_h3", {}); im = c.get("image", {}); custom = c.get("engines", {})
+im_prov = im.get("provider", "codex")
+if im_prov == "codex":
+    line(bool(shutil.which("codex")), "出图通道：codex CLI", "装并登录 https://github.com/openai/codex，或 configure.py --image-provider mcp")
+elif im_prov == "mcp":
+    line(True, "出图通道：mcp（art.py export → flow-mcp / pika / renoise → art.py ingest）")
+elif im_prov == "command":
+    exe = (shlex.split(im.get("command", "")) or [""])[0]
+    line(bool(exe and (shutil.which(exe) or Path(exe).expanduser().exists())), f"出图通道：command（{im.get('command', '')[:60]}）", f"命令 {exe} 找不到")
 have = bool(h.get("host") and h.get("comfy_root") and h.get("ports"))
+colab_runner = Path(ch["runner_path"]).expanduser() if ch.get("runner_path") else None
+have_colab = bool(colab_runner and colab_runner.is_file())
 od_key = bool(os.environ.get("OPENDESIGN_API_KEY")) or bool(c.get("opendesign", {}).get("env_file") and Path(c["opendesign"]["env_file"]).expanduser().exists())
 try: cur = (engine(need=False) or {}).get("name")
 except SystemExit as e: cur = None; line(False, "工程选的生成方式", str(e).splitlines()[0])
@@ -39,12 +54,18 @@ want = opt("--engine") or ("h3" if "--h3" in sys.argv or "--comfy" in sys.argv e
 
 print(f"\n用什么生成视频（用户配置 {config_path()}）")
 mark = lambda n: "  ← 这个工程用的" if n == cur else ""
-print("  ✓ manual：不用配置，导出每段的包，自己去任何平台生成" + mark("manual"))
+print("  ✓ manual：导出每段包 + gen/pack/manifest.json（Agent 调 flow-mcp / pika / renoise 或网页手工生成）" + mark("manual"))
 for n, e in custom.items():
     exe = (shlex.split(e.get("command", "")) or [""])[0]
     line(bool(shutil.which(exe) or Path(exe).expanduser().exists()) or n != (want or cur), f"{n}：{e.get('command', '')[:70]}" + mark(n), f"命令 {exe} 找不到")
+print(("  ✓ " if have_colab else "  – ") + f"colab-h3：Colab MiniMax H3 批量调度（纯 FLF2V，不吃白模）{'' if have_colab else '（没配置）'}" + mark("colab-h3"))
 print(("  ✓ " if have else "  – ") + "h3：自己部署的 ComfyUI + MiniMax H3" + ("" if have else "（没配置）") + mark("h3"))
 print(("  ✓ " if od_key else "  – ") + "opendesign：Open Design 媒体接口" + ("" if od_key else "（没有密钥）") + mark("opendesign"))
+if (want or cur) == "colab-h3":
+    line(have_colab, "colab-h3 调度脚本", "configure.py --colab-runner /path/to/h3_colab_run.py")
+    if have_colab:
+        vdir = colab_runner.parent / "vendor"
+        line(vdir.is_dir(), f"colab-h3 vendor 目录（{vdir.name}）", "调度脚本同级缺少 vendor/ 目录")
 if not cur: print("  还没定用哪一种：问用户，写进工程的 project.json（\"engine\"），或 configure.py --default-engine <名字>")
 if have and h["host"] != "local" and (want or cur) == "h3": line(bool(shutil.which("ssh")), "ssh")
 if (want or cur) == "h3" and not have: line(False, "h3 的配置", "问用户 ComfyUI 在哪，然后 configure.py --host <ssh别名|local> --comfy-root <路径> --ports 8188")

@@ -7,7 +7,7 @@
 """
 import re, subprocess, sys
 from pathlib import Path
-from common import ROOT, FPS, project, size, plan, keyname, ffmpeg, probe, sheet, opt
+from common import ROOT, FPS, project, size, plan, keyname, ffmpeg, probe, sheet, opt, check_disk_space
 
 P = project(); W, H = size(P)
 REF = ROOT / "ref/ref.mp4"
@@ -29,6 +29,7 @@ def grab(frames, outdir):
 
 
 def do_ref():
+    check_disk_space()
     (ROOT / "ref").mkdir(exist_ok=True); i = probe(P["source"])
     ffmpeg("-i", P["source"], "-vf", f"{crop_vf()}fps={FPS},scale={W}:{H}:flags=lanczos", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-an", REF)
     if i["audio"]: ffmpeg("-i", P["source"], "-vn", "-c:a", "pcm_s16le", "-ar", "48000", ROOT / "ref/audio.wav")

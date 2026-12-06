@@ -1,7 +1,9 @@
 .DS_Store
 __pycache__/
 *.pyc
+.pytest_cache/
 node_modules/
+/review/
 
 # digital-human-koubo：上游作者的数字人形象图，按上游 NOTICE 不随仓库分发
 skills/digital-human-koubo/assets/avatar_ref.jpg

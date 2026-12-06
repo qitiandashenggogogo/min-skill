@@ -19,7 +19,7 @@
 import importlib, sys
 from common import engine
 
-MOD = {"h3": "gen_h3", "opendesign": "gen_od", "command": "gen_any", "manual": "gen_any"}
+MOD = {"h3": "gen_h3", "colab-h3": "gen_colab_h3", "opendesign": "gen_od", "command": "gen_any", "manual": "gen_any"}
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""

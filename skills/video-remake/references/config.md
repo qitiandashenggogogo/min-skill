@@ -14,8 +14,11 @@
  "seed": 20261201,
  "job": "vr_arrow_palace",                  // 可选：ComfyUI 机器上 input/output 的子目录名，只能用字母数字下划线连字符
  "ai_label": "AI 生成",                      // 可选：写进成片的元数据（公开发布时要标）
- "engine": "manual",                        // 用什么生成视频，问过用户再写：manual / 用户自己接的名字 / h3 / opendesign（见 engines.md）。不写就用用户配置的 default_engine
- "model": "..."                             // 可选：这种生成方式下用哪个模型（opendesign 用它；自己接的命令里是 {model}）
+ "engine": "manual",                        // 用什么生成视频，问过用户再写：manual（含 MCP 编排）/ colab-h3 / 用户自己接的名字 / h3 / opendesign
+ "model": "...",                            // 可选：这种生成方式下用哪个模型（opendesign 用它；自己接的命令里是 {model}）
+ "profile": "curtain-tiktok",               // 可选：设成 curtain-tiktok 时，自动追加洁净空气描述、finish.py cut 默认输出 silent（无音轨 -an）
+ "audio_policy": "silent",                  // 可选：覆盖 finish.py cut 默认音轨档位（source / silent / foley_only / gen / mix）
+ "allow_atmosphere_words": false            // 可选：默认 false，拦截粉尘/光束/雾气词；确需雾/烟创意时显式设 true
 }
 ```
 常用 `size`：16:9 → `[1152, 640]`，4:3 → `[1024, 768]`，1:1 → `[896, 896]`，9:16 → `[640, 1152]`。
@@ -110,7 +113,8 @@
             "durations": [5, 10], "jobs": 2, "env_file": "~/.config/video-remake/myapi.env"}
  },
  "h3": {"host": "my-gpu", "comfy_root": "/path/to/ComfyUI", "ports": [8188]},      // 自己的 ComfyUI：h3 用它生成，control.py 用它做深度和抠人
+ "colab_h3": {"runner_path": "/path/to/h3_colab_run.py", "gpu": "A100", "web_gpu_fallback": "A100,L4", "turbo_steps": 8, "auto_web": true},
  "opendesign": {"env_file": "~/.config/video-remake/opendesign.env"},
- "image": {"model": "..."}                            // 出图用哪个 Codex 模型
+ "image": {"provider": "mcp", "model": "...", "extra_args": []}                  // provider: codex（默认）/ mcp（art.py export+ingest）/ command
 }
 ```

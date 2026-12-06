@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""美术：定妆图 + 关键帧重绘（Codex 出图）。在工程根目录跑。
+"""美术：定妆图 + 关键帧重绘（支持 Codex CLI / MCP 导出回收 / 自定义命令）。在工程根目录跑。
 
   python3 art.py cast [--only emperor,arrow] [--jobs 3]     world.json 里每个角色/道具/场景出一张定妆图 → cast/<id>.png
   python3 art.py keys [--only 0,140] [--jobs 4] [--dry]      plan.json 里每个关键帧：原帧 → 新世界观的同构图帧 → keys/new/fNNNN.png
+  python3 art.py export [--only ...] [--pad]                 导出 MCP 生图任务清单 qc/art_tasks.json（默认不垫 3:2 边，按工程原比例给 flow-mcp / pika / renoise）
+  python3 art.py ingest [--only ...]                         把 MCP 落盘到 keys/raw/ 或 cast/ 的图校验比例、裁切/贴回背景并刷新检验拼图
   python3 art.py sheet                                       检验拼图 qc/cast.jpg、qc/keys.jpg（上原片、下新帧）
 
 关键帧重绘的原则：机位、透视、每样东西的位置和轮廓都不动，只把"它是什么"换掉。这样原片的深度图还能贴住新画面。
 已有结果不重做；要重做先删文件，或 --redo。
 """
-import concurrent.futures as cf, shutil, sys
+import concurrent.futures as cf, hashlib, json, shutil, sys
 from pathlib import Path
-from common import ROOT, load, plan, project, size, keyname, make_image, image_why, model_canvas, pad_to_canvas, crop_from_canvas, sheet, opt, flag, only, ffmpeg
+from PIL import Image, ImageOps
+from common import (ROOT, load, plan, project, size, keyname, make_image, image_why, model_canvas,
+                    pad_to_canvas, crop_from_canvas, sheet, opt, flag, only, ffmpeg,
+                    aspect_ratio_label, check_forbidden_prompts)
 
 P = project(); W, H = size(P); WORLD = load("world.json")
 CAST = WORLD.get("cast", {})
@@ -49,7 +54,7 @@ def do_cast(cid):
     return cid, "✓" if ok else "✗ " + image_why(ROOT / f"qc/log/cast_{cid}.log")
 
 
-def key_prompt(k, clay=False):
+def key_prompt(k, clay=False, padded=True):
     refs = [r for r in k.get("cast", []) if r in CAST]
     ref_txt = " ".join(f"Attached image {i + 2} is the design sheet of {CAST[r].get('name', r)}: wherever {CAST[r].get('name', r)} appears, "
                        f"match that design exactly (face, hair, costume, colours, materials)." for i, r in enumerate(refs))
@@ -64,12 +69,13 @@ def key_prompt(k, clay=False):
             f"Staging of this frame: {k['edit']} "
             f"{ref_txt} "
             "Nothing from the original era may appear: " + WORLD.get("purge", "no modern objects") + ". "
-            "Keep everything important away from the far left and right edges: they will be cropped off. "
+            + ("Keep everything important away from the far left and right edges: they will be cropped off. " if padded else "") +
             f"{NO_TEXT}"
         ).replace("  ", " ")
     hero = WORLD.get("hero")
     hero_txt = (f"The object the camera is following ({hero['was']}) becomes {hero['now']} — at the same position, the same size on screen and the same direction of travel. "
                 if hero and not k.get("no_hero") else "")
+    pad_txt = "The thin strips at the very edges of the first image are mirrored padding: just continue the scene naturally there. " if padded else ""
     return (
         "EDIT the first attached image; do not create a new composition. It is one frame of a continuous video shot. "
         f"Re-imagine the whole frame in this world: {WORLD['setting']} "
@@ -82,7 +88,7 @@ def key_prompt(k, clay=False):
         f"What changes in this frame: {k['edit']} "
         f"{ref_txt} "
         "Everything from the original era must be gone: " + WORLD.get("purge", "no modern objects") + ". "
-        "The thin strips at the very edges of the first image are mirrored padding: just continue the scene naturally there. "
+        f"{pad_txt}"
         f"{NO_TEXT}"
     ).replace("  ", " ")
 
@@ -185,17 +191,100 @@ def make_sheets():
     print("检验图：qc/cast.jpg  qc/keys.jpg")
 
 
+def do_export(O):
+    """导出 MCP 生图任务清单 qc/art_tasks.json（默认不垫 3:2 边，按工程原比例出图给 flow-mcp / pika / renoise）。"""
+    D = plan(); check_forbidden_prompts(world=WORLD, plan_data=D)
+    use_pad = flag("--pad"); redo = flag("--redo"); ratio = aspect_ratio_label(W, H)
+    tasks = []
+    for cid, c in CAST.items():
+        if O and cid not in O: continue
+        out = ROOT / f"cast/{cid}.png"
+        if out.exists() and not redo: continue
+        prompt = cast_prompt(cid, c)
+        tasks.append({"kind": "cast", "id": cid, "label": c.get("label", cid), "aspect_ratio": "16:9",
+                      "width": 1536, "height": 1024, "padded": False, "source_image": None, "reference_images": [],
+                      "prompt": prompt, "raw_out": str(out), "final_out": str(out),
+                      "sig": hashlib.sha1(prompt.encode()).hexdigest()[:12]})
+    for k in D["keys"]:
+        n = keyname(k["f"])
+        if O and str(k["f"]) not in O and n not in O: continue
+        out = ROOT / f"keys/new/{n}.png"
+        if out.exists() and not redo: continue
+        src = ROOT / f"keys/src/{n}.png"
+        if not src.exists(): sys.exit(f"缺少原帧 {src.relative_to(ROOT)}（先跑 prep.py keys）")
+        clay = None if k.get("keep_people") else clay_frame(k["f"])
+        base = clay or src
+        if use_pad:
+            inp = ROOT / f"keys/pad/{n}.png"; pad_to_canvas(base, inp, W, H)
+            cw, ch = model_canvas(W, H); ar = aspect_ratio_label(cw, ch)
+        else:
+            inp = base; cw, ch = W, H; ar = ratio
+        refs = [str(ROOT / f"cast/{r}.png") for r in k.get("cast", []) if r in CAST]
+        prompt = key_prompt(k, bool(clay), padded=use_pad)
+        tasks.append({"kind": "key", "id": n, "f": k["f"], "label": k.get("label", ""), "aspect_ratio": ar,
+                      "width": cw, "height": ch, "padded": use_pad, "source_image": str(inp), "reference_images": refs,
+                      "prompt": prompt, "raw_out": str(ROOT / f"keys/raw/{n}.png"), "final_out": str(out),
+                      "sig": hashlib.sha1((prompt + str(inp)).encode()).hexdigest()[:12]})
+    out_json = ROOT / "qc/art_tasks.json"; out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps({"project_size": [W, H], "aspect_ratio": ratio, "padded": use_pad, "tasks": tasks}, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"已导出 {len(tasks)} 条出图任务 → {out_json.relative_to(ROOT)}（比例 {ratio}，垫边 {'开' if use_pad else '关'}）")
+
+
+def _find_raw(stem_path):
+    p = Path(stem_path)
+    if p.exists(): return p
+    for ext in (".png", ".jpg", ".jpeg", ".webp"):
+        cand = p.with_suffix(ext)
+        if cand.exists(): return cand
+    return None
+
+
+def do_ingest(O):
+    """回收 MCP 落盘到 keys/raw/ 或 cast/ 的图片：校验比例、按需裁切并刷新检验拼图。"""
+    D = plan(); manifest_p = ROOT / "qc/art_tasks.json"
+    padded_map = {}
+    if manifest_p.exists():
+        m = json.loads(manifest_p.read_text(encoding="utf-8"))
+        for t in m.get("tasks", []):
+            padded_map[t["id"]] = bool(t.get("padded"))
+    ingested, missing = 0, []
+    for k in D["keys"]:
+        n = keyname(k["f"])
+        if O and str(k["f"]) not in O and n not in O: continue
+        raw = _find_raw(ROOT / f"keys/raw/{n}.png")
+        if not raw:
+            if not (ROOT / f"keys/new/{n}.png").exists(): missing.append(n)
+            continue
+        out = ROOT / f"keys/new/{n}.png"; out.parent.mkdir(parents=True, exist_ok=True)
+        im = Image.open(raw).convert("RGB"); rw, rh = im.size
+        if padded_map.get(n):
+            im.save(out); crop_from_canvas(out, W, H)
+        else:
+            if abs((rw / rh) - (W / H)) / (W / H) > 0.25:
+                sys.exit(f"关键帧 {n} 比例错配：落盘图 {rw}x{rh}，工程目标 {W}x{H}（请按 {aspect_ratio_label(W, H)} 重新生成）")
+            ImageOps.fit(im, (W, H), Image.LANCZOS).save(out)
+        if WORLD.get("keep_scene"): paste_scene_back(k["f"], out)
+        ingested += 1
+        print(f"  ✓ {n} ← {raw.relative_to(ROOT)} ({rw}x{rh}) → {out.relative_to(ROOT)}")
+    make_sheets()
+    print(f"已回收 {ingested} 张关键帧" + (f"；尚缺 {missing}" if missing else "，全部就绪"))
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     O = only()
     if cmd == "cast":
+        check_forbidden_prompts(world=WORLD)
         ids = [c for c in CAST if not O or c in O]
         bad = pool(do_cast, ids, int(opt("--jobs", "3"))); make_sheets(); sys.exit(1 if bad else 0)
     elif cmd == "keys":
-        ks = [k for k in plan()["keys"] if not O or str(k["f"]) in O]
+        D = plan(); check_forbidden_prompts(world=WORLD, plan_data=D)
+        ks = [k for k in D["keys"] if not O or str(k["f"]) in O]
         if flag("--dry"):
             for k in ks: print(f"--- f{k['f']}\n{key_prompt(k)}\n")
             sys.exit(0)
         bad = pool(do_key, ks, int(opt("--jobs", "4"))); make_sheets(); sys.exit(1 if bad else 0)
+    elif cmd == "export": do_export(O)
+    elif cmd == "ingest": do_ingest(O)
     elif cmd == "sheet": make_sheets()
     else: sys.exit(__doc__)

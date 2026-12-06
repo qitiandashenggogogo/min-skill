@@ -18,7 +18,7 @@
 """
 import hashlib, json, shutil, sys, time
 from pathlib import Path
-from common import ROOT, FPS, project, size, plan, load, keyname, opt, flag, only
+from common import ROOT, FPS, project, size, plan, load, keyname, opt, flag, only, check_forbidden_prompts, check_disk_space, h3_prompt_for
 import h3_client as h3
 
 P = project(); W, H = size(P); WORLD = load("world.json")
@@ -57,7 +57,7 @@ def prompt_for(s, D):
 
 
 def tasks(O):
-    D = plan(); out = []
+    D = plan(); check_forbidden_prompts(world=WORLD, plan_data=D); out = []
     for i, s in enumerate(D["segments"]):
         if O and s["id"] not in O: continue
         a, b = s["start"], s["start"] + s["len"] - 1
@@ -138,6 +138,7 @@ def do_print():
 
 
 def do_run():
+    check_disk_space()
     steps = int(opt("--steps", "8")); c = h3.conf(); T = tasks(only())
     redo = set(opt("--redo", "").split(",")) - {""}
     if redo: T = [t for t in tasks(redo)]

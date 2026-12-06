@@ -1,5 +1,5 @@
-"""video-remake 公共部分：工程文件、ffmpeg、出图通道。脚本都在工程根目录跑。"""
-import json, os, re, subprocess, sys
+"""video-remake 公共部分：工程文件、ffmpeg、出图通道、禁词与磁盘门禁。脚本都在工程根目录跑。"""
+import json, math, os, re, shlex, shutil, subprocess, sys
 from pathlib import Path
 
 try:
@@ -10,10 +10,145 @@ except ImportError:
 SKILL = Path(__file__).resolve().parent.parent
 ROOT = Path.cwd()
 FPS = 24                              # 工程里一律 24 帧/秒：原片先转成它，各段生成后也对齐到它
-MIN_LEN, MAX_LEN = 124, 362           # 只在用 H3 时检查：它的训练区间（约 5–15 秒），帧数是 17k+5
+MIN_LEN, MAX_LEN = 124, 362           # 只在用本地 H3（带白模）时检查：训练区间（约 5–15 秒），帧数是 17k+5
 MAX_IMAGES = 5                        # Codex 一次最多看 5 张图
+MIN_DISK_GB = 20.0                    # 磁盘可用空间硬红线（GiB）
 RIGHTS = {"own", "licensed", "public-domain", "study-only"}
 OK_JOB = re.compile(r"^[A-Za-z0-9_-]+$")
+IMAGE_PROVIDERS = ("codex", "mcp", "command")
+
+# 禁词（粉尘/光束/雾气类词会在 Veo / 视频模型里出白烟雾瑕疵）；前置否定词（no haze / 无雾气）放行
+_NEG_PREFIX = r"(?<!no\s)(?<!without\s)(?<!zero\s)(?<!无)(?<!不含)(?<!禁止)"
+FORBIDDEN_ATMOSPHERE = [
+    ("dust motes", re.compile(_NEG_PREFIX + r"\bdust\s+motes?\b", re.I)),
+    ("floating particles", re.compile(_NEG_PREFIX + r"\bfloating\s+particles?\b", re.I)),
+    ("sunbeam", re.compile(_NEG_PREFIX + r"\bsunbeams?\b", re.I)),
+    ("light rays", re.compile(_NEG_PREFIX + r"\blight\s+rays?\b", re.I)),
+    ("volumetric light", re.compile(_NEG_PREFIX + r"\bvolumetric\s+light(?:ing|s)?\b", re.I)),
+    ("haze", re.compile(_NEG_PREFIX + r"\bhaz(?:e|y)\b", re.I)),
+    ("mist", re.compile(_NEG_PREFIX + r"\bmist(?:y)?\b", re.I)),
+    ("fog", re.compile(_NEG_PREFIX + r"\bfog(?:gy)?\b", re.I)),
+    ("smoke", re.compile(_NEG_PREFIX + r"\bsmok(?:e|y)\b", re.I)),
+    ("pollen", re.compile(_NEG_PREFIX + r"\bpollen\b", re.I)),
+    ("尘埃/粉尘", re.compile(_NEG_PREFIX + r"(?:尘埃|粉尘|漂浮颗粒|飘浮颗粒)")),
+    ("光柱/丁达尔", re.compile(_NEG_PREFIX + r"(?:光柱|丁达尔|体积光)")),
+    ("雾气/烟雾", re.compile(_NEG_PREFIX + r"(?:雾气|薄雾|烟雾)")),
+]
+
+
+def find_forbidden_words(text):
+    """扫描单段文本中的粉尘/光束/雾气禁词（忽略 no haze / 无雾气 等显式否定）。返回命中标签列表。"""
+    if not text or not isinstance(text, str):
+        return []
+    hits = []
+    for label, pat in FORBIDDEN_ATMOSPHERE:
+        if pat.search(text):
+            hits.append(label)
+    return hits
+
+
+def check_forbidden_prompts(world=None, plan_data=None, extra=None, allow=False):
+    """全通道禁词门禁：同时覆盖 art.py（定妆/关键帧）、segs.py、gen_h3.py、gen_colab_h3.py。"""
+    if allow or flag("--allow-atmosphere-words"):
+        return
+    P = load("project.json", need=False) or {}
+    if P.get("allow_atmosphere_words"):
+        return
+    found = []
+    def scan(where, val):
+        h = find_forbidden_words(val)
+        if h:
+            found.append((where, h))
+    if world:
+        for k in ("setting", "style"):
+            scan(f"world.{k}", world.get(k))
+        for sk, sv in (world.get("styles") or {}).items():
+            scan(f"world.styles.{sk}", sv)
+        hero = world.get("hero") or {}
+        scan("world.hero.now", hero.get("now"))
+        for cid, c in (world.get("cast") or {}).items():
+            scan(f"world.cast.{cid}.desc", c.get("desc"))
+            scan(f"world.cast.{cid}.style", c.get("style"))
+    if plan_data:
+        for k in plan_data.get("keys") or []:
+            scan(f"plan.keys[f{k.get('f')}].edit", k.get("edit"))
+            scan(f"plan.keys[f{k.get('f')}].style", k.get("style"))
+        for s in plan_data.get("segments") or []:
+            for field in ("desc", "cam", "style"):
+                scan(f"plan.segments[{s.get('id')}].{field}", s.get(field))
+    for where, val in (extra or []):
+        scan(where, val)
+    if found:
+        lines = ["发现视频/出图禁词（粉尘/光束/雾气类词容易出白烟雾废片），已阻断："]
+        for where, h in found:
+            lines.append(f"  - {where}: {', '.join(h)}")
+        lines.append("请删掉上述词汇（或改写为洁净空气描述）；若创意上确需雾/烟效果，在 project.json 写 \"allow_atmosphere_words\": true 或传 --allow-atmosphere-words。")
+        sys.exit("\n".join(lines))
+
+
+def check_disk_space(path=None, min_gb=None):
+    """磁盘可用空间门禁：低于 20 GiB 时停下提醒清理或换外置盘（可通过 --allow-low-disk 或 VIDEO_REMAKE_ALLOW_LOW_DISK=1 放行）。"""
+    if flag("--allow-low-disk") or os.environ.get("VIDEO_REMAKE_ALLOW_LOW_DISK") == "1":
+        return
+    limit = float(os.environ.get("VIDEO_REMAKE_MIN_DISK_GB", MIN_DISK_GB)) if min_gb is None else float(min_gb)
+    target = Path(path or ROOT).resolve()
+    while not target.exists() and target.parent != target:
+        target = target.parent
+    free_gb = shutil.disk_usage(target).free / (1024 ** 3)
+    if free_gb < limit:
+        sys.exit(f"磁盘可用空间不足：{target} 所在分区仅剩 {free_gb:.1f} GiB（红线 {limit:.0f} GiB）。"
+                 "请先清理空间或把工程目录建到外置盘；确认强行继续可传 --allow-low-disk。")
+
+
+def align_h3_frames(n):
+    """MiniMax H3 24fps 时间网格硬约束：向上对齐到 17k + 5（如 22/39/56/73/90/107/124）。"""
+    n = max(22, int(n))
+    return n + (5 - n % 17) % 17
+
+
+def aspect_ratio_label(W, H):
+    """把工程宽高映射为 MCP / 平台常用比例枚举（16:9 / 9:16 / 4:3 / 3:4 / 1:1）。"""
+    r = W / H
+    choices = [("16:9", 16 / 9), ("9:16", 9 / 16), ("4:3", 4 / 3), ("3:4", 3 / 4), ("1:1", 1.0)]
+    best, diff = min(((name, abs(r - val)) for name, val in choices), key=lambda x: x[1])
+    if diff <= 0.12:
+        return best
+    g = math.gcd(W, H)
+    return f"{W // g}:{H // g}"
+
+
+def next_version_path(path):
+    """绝不覆盖已有交付物：path 不存在时直接返回，否则按 _v2 / _v3 ... 递增。"""
+    p = Path(path)
+    if not p.exists():
+        return p
+    v = 2
+    while True:
+        cand = p.with_name(f"{p.stem}_v{v}{p.suffix}")
+        if not cand.exists():
+            return cand
+        v += 1
+
+
+def h3_prompt_for(s, world, fps=FPS):
+    """MiniMax H3 专用首尾帧提示词格式（<Picture 1>/<Picture 2> + integrated_multimodal_description）。"""
+    T = (s["len"] - 1) / fps
+    stl = s.get("style")
+    style = world.get("styles", {}).get(stl, stl) if stl else world["style"]
+    cam = s.get("cam", "The camera move is fast, smooth and continuous.")
+    sound = s.get("sound", world.get("sound", "Natural ambience that fits the scene."))
+    keep_scene = s.get("keep_scene", world.get("keep_scene"))
+    return (
+        "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced. "
+        f"At {T:.2f} seconds into the target video, <Picture 2> (from [Shot 1]) is fully referenced.\n\n"
+        f"integrated_multimodal_description: [Shot 1] {style}. One continuous unbroken shot with no cuts. "
+        f"The video begins exactly from <Picture 1> and ends exactly on <Picture 2>. "
+        f"{cam} {s.get('desc', '')} "
+        "People, costumes, props and buildings keep the look they have in <Picture 1> and <Picture 2>. Nobody speaks. "
+        + ("The location, background, light and every object stay exactly as they are; only the people are new. " if keep_scene else "") +
+        "No subtitles, captions, logos, watermarks or on-screen text of any kind appear.\n\n"
+        f"overall_soundscape: {sound}\n\nnon_diegetic_music: N/A"
+    ).replace("  ", " ")
 
 
 def config_path():
@@ -47,13 +182,14 @@ def size(P=None):
     return W, H
 
 
-BUILTIN_ENGINES = ("h3", "opendesign", "manual")
+BUILTIN_ENGINES = ("h3", "colab-h3", "opendesign", "manual")
 
 
 def engine(need=True):
     """用什么生成视频。skill 不绑定任何一家：project.json 的 engine（或用户配置的 default_engine）写名字。
-      manual      什么平台都行：导出每段的首帧、尾帧、提示词，用户自己去生成，把片子放回来
+      manual      什么平台都行（含 Agent 调 flow-mcp / pika / renoise MCP）：导出每段的包和 manifest.json，放回后自动对齐
       <自己起的名>  用户配置 engines.<名字>.command 里的一条命令（任何平台的接口、本地模型）
+      colab-h3    批量调用本机 Colab MiniMax H3 调度器（纯首尾帧 FLF2V，不吃白模和锚点，一次开机跑整批）
       h3          自带的适配：用户自己部署的 MiniMax H3（ComfyUI），吃控制视频和段内锚点
       opendesign  自带的适配：Open Design 媒体接口上的视频模型
     → {"name", "type", "control"（吃不吃控制视频）, "anchors"（吃不吃段内锚点）, ...用户配置里的项}；还没定时 need=False 返回 None。"""
@@ -62,15 +198,18 @@ def engine(need=True):
     if not name:
         if not need: return None
         sys.exit("还没定用什么生成视频。问用户，然后写进 project.json 的 engine（或 configure.py --default-engine）：\n"
-                 "  manual      什么平台都行：脚本导出每段的首帧、尾帧、提示词，你去平台上生成，把片子放回来\n"
+                 "  manual      什么平台都行（含 flow-mcp / pika / renoise MCP）：导出每段的包与 manifest.json，放回后对齐\n"
                  "  <名字>      你自己接的平台或本地模型：configure.py --engine <名字> --command '...'\n"
-                 "  h3          自己部署的 MiniMax H3（ComfyUI）\n"
+                 "  colab-h3    Colab MiniMax H3 批量调度（纯首尾帧 FLF2V，一次开机跑整批）\n"
+                 "  h3          自己部署的 MiniMax H3（ComfyUI，带白模与段内锚点）\n"
                  "  opendesign  Open Design 媒体接口\n"
                  + (f"  已经配置过的：{', '.join(custom)}\n" if custom else "") + "细节见 references/engines.md")
     if name in custom:
         e = {"jobs": 1, **custom[name], "name": name, "type": "command"}
         if not e.get("command"): sys.exit(f"用户配置里 engines.{name} 没有 command（configure.py --engine {name} --command '...'）")
         e["control"] = "{control}" in e["command"]; e["anchors"] = False
+    elif name == "colab-h3":
+        e = {**c.get("colab_h3", {}), "name": "colab-h3", "type": "colab-h3", "control": False, "anchors": False}
     elif name in BUILTIN_ENGINES:
         e = {"name": name, "type": name, "control": name == "h3", "anchors": name == "h3"}
     else:
@@ -184,20 +323,52 @@ def image_why(log):
     return (err[-1] if err else t.strip().splitlines()[-1] if t.strip() else "没有输出")[:200]
 
 
+def load_env_file(env_file=None):
+    """从 env_file（chmod 600）读取 KEY=VALUE 注入子进程环境；不回显值。"""
+    env = dict(os.environ)
+    if env_file and Path(env_file).expanduser().exists():
+        for m in re.finditer(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]?([^'\"\n]*)['\"]?\s*$",
+                             Path(env_file).expanduser().read_text(encoding="utf-8"), re.M):
+            env.setdefault(m[1], m[2])
+    return env
+
+
 def make_image(images, prompt, out, log, canvas):
-    """出图（Codex CLI）。images 为空 = 文生图；第一张是要改的图，后面是参考。结果是模型画布尺寸，调用方自己裁。
+    """出图（支持 codex / command / mcp）。images 为空 = 文生图；第一张是要改的图，后面是参考。
     out 写在工程目录里；旧文件先删，不会把上次的残留当成这次成功。"""
-    conf = config().get("image", {}); out = Path(out).resolve(); log = Path(log)
+    conf = config().get("image", {}); prov = conf.get("provider", "codex")
+    out = Path(out).resolve(); log = Path(log)
     out.parent.mkdir(parents=True, exist_ok=True); log.parent.mkdir(parents=True, exist_ok=True); out.unlink(missing_ok=True)
+    if prov == "mcp":
+        log.write_text("ERROR: 当前 image.provider=mcp，请用 art.py export 导出任务，由 Agent 调 flow-mcp / pika / renoise 出图后再跑 art.py ingest\n", encoding="utf-8")
+        return False
+    if prov == "command":
+        cmd_tpl = conf.get("command", "")
+        if not cmd_tpl:
+            log.write_text("ERROR: image.provider=command 但未配置 image.command（configure.py --image-provider command --image-command '...'）\n", encoding="utf-8")
+            return False
+        pf = log.with_suffix(".prompt.txt"); pf.write_text(prompt, encoding="utf-8")
+        v = {"prompt": prompt, "prompt_file": str(pf), "refs": ",".join(str(i) for i in images),
+             "source": str(images[0]) if images else "", "width": str(canvas[0]), "height": str(canvas[1]), "out": str(out)}
+        argv = [re.sub(r"\{(\w+)\}", lambda m: v[m[1]] if m[1] in v else m[0], a) for a in shlex.split(cmd_tpl)]
+        env = load_env_file(conf.get("env_file"))
+        with open(log, "w", encoding="utf-8") as lf:
+            lf.write(f"[command] {argv[0]}\n[images] {[str(i) for i in images]}\n"); lf.flush()
+            try:
+                r = subprocess.run(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT).returncode
+            except OSError as e:
+                lf.write(f"ERROR: 出图命令启动失败：{e}\n"); return False
+        return r == 0 and out.exists() and out.stat().st_size > 0
     full = (f"{prompt}\n\nUse the image generation tool. Output size {canvas[0]}x{canvas[1]}. "
             f"Save the final image file as {out.relative_to(ROOT)} in the current directory (copy or move it there), then reply with just the path.")
+    extra_args = list(conf.get("extra_args") or [])
     models = [conf.get("model", "")] + [m for m in conf.get("fallback_models", []) if m]
     for m in models:
-        args = ["codex", "exec", "-s", "workspace-write", "--skip-git-repo-check"] + (["-m", m] if m else [])
+        args = ["codex", "exec", "-s", "workspace-write", "--skip-git-repo-check"] + extra_args + (["-m", m] if m else [])
         for f in images[:MAX_IMAGES]: args += ["-i", str(f)]
         args.append("-")
         for _ in range(2):
-            with open(log, "w") as lf:
+            with open(log, "w", encoding="utf-8") as lf:
                 lf.write(f"[prompt]\n{full}\n[images] {[str(i) for i in images]}\n"); lf.flush()
                 try: subprocess.run(args, input=full, text=True, cwd=ROOT, stdout=lf, stderr=subprocess.STDOUT)
                 except FileNotFoundError: lf.write("ERROR: 没装 codex CLI\n"); return False

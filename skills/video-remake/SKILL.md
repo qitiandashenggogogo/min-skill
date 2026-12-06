@@ -1,41 +1,68 @@
 ---
 name: video-remake
-description: 「videoRemake / 视频翻拍」：给一段有权使用的视频，聊几句，出另一个版本——镜头运动、节奏、每个节拍的时间点都照原片，内容整个换掉：换世界观（现代街头 → 古代皇宫、欧洲中世纪）、换画风（真人 → 动漫、水墨、黏土）、换完整角色（脸、身体、服装一起换）、或者一路穿越不同画风。流程：拆原片 → 和用户定节拍表 → 定妆图 → 逐张重绘关键帧（原片里的人先换成灰模）→ 按节拍分段、每段首尾都钉在关键帧上逐段生成 → 变速对齐、拼片配声 → 节点图管理页。生成视频这一步不绑定任何平台：用户说用什么就用什么——自己的显卡和本地模型、任何视频平台的接口、或者在网页上手工生成后把片子放回来。触发：videoRemake、video-remake、「翻拍这个视频」「把这个视频改成古代 / 中世纪 / 动漫风」「照这个视频的运镜做一个…版本」「换成另一个世界观」「整个角色换掉」「穿越不同画风」，以及成片后按段返工。只换演员的脸、别的都不动，用 copy-kakasi。不用于：把未同意的真人、未成年人、公众人物放进去；去水印；绕过平台下载限制。
+description: 「videoRemake / 视频翻拍」：给一段有权使用的视频，聊几句，出另一个版本——镜头运动、节奏、每个节拍的时间点都照原片，内容整个换掉：换世界观（现代街头 → 古代皇宫、欧洲中世纪）、换画风（真人 → 动漫、水墨、黏土）、换完整角色（脸、身体、服装一起换）、穿越不同画风，或用于 TikTok / 电商窗帘多镜头二创翻拍。流程：拆原片 → 确认产品形态与节拍表 → 定妆图 → 逐张重绘关键帧（原片里的人先换成灰模）→ 按节拍分段、每段首尾钉在关键帧上逐段生成 → 变速对齐、拼片配声（含 TikTok 无口播 silent/foley 档）→ 节点图管理页。生图与生视频不绑定平台：支持 Codex CLI、MCP 编排（flow-mcp / pika / renoise）、Colab MiniMax H3 批处理（colab-h3）、本地 ComfyUI H3、自定义命令或手工包。触发：videoRemake、video-remake、「翻拍这个视频」「把这个视频改成古代 / 中世纪 / 动漫风」「照这个视频的运镜做一个…版本」「换成另一个世界观」「整个角色换掉」「穿越不同画风」「窗帘/TikTok 多镜头二创翻拍」，以及成片后按段返工。只换演员的脸用 copy-kakasi；≤15 秒单纯给窗帘换花型用 video-pattern-swap。不用于：把未同意的真人、未成年人、公众人物放进去；绕过平台下载限制。
 ---
 
 # videoRemake：运镜和节奏照原片，内容整个换掉
 
 `scripts/` 靠工程里的 3 个 json 驱动，命令一律在**工程根目录**跑：`S=<本 skill>/scripts; python3 $S/xxx.py ...`
 
+## 入口快道分流（先判复杂度，别杀鸡用牛刀）
+- **≤15 秒单纯窗帘换花型 / 保原视频运动换布料** → 直接转 `video-pattern-swap`（WAN 3.0 omni-video 一步到位），不走本 skill。
+- **简单单主体整片二创** → 提示用户可评估 Pika `edit_video` 或 Renoise 模板整片直出。
+- **多镜头 / 一镜到底 / 跨世界观 / 换完整角色 / 整片锁不住需要逐段钉关键帧** → 进入本 skill（进入后在工程内只调 Renoise 的上传/生成/下载工具，**禁止**调用 Renoise 的 `search_skills`、`load_skill`、`open_studio`，防止双头编排冲突）。
+
 这个 skill 管的是**怎么做出来**：怎么拆原片、怎么定节拍、关键帧怎么画、段怎么切、接缝怎么对齐。**用哪个视频模型、哪个平台由用户定**，skill 不替用户选，也不绑定哪一家。
 
 为什么对得上原片：每个节拍钉一张**照原帧重绘的关键帧**，相邻两段共用同一张，各段生成后对齐到它在原片里的帧数。视频模型能吃控制视频时，再加上**原片的深度图（白模）**，段内的动作也由原片驱动。
 
 ## 红线（开工前讲清楚）
+- **磁盘空间先查**：`doctor.py`、`prep.py ref`、`gen.py run` 自动检查当前分区可用空间，`<20 GiB` 会阻断报警，请先清理或把工程目录建到外置盘。
+- **电商 / 窗帘产品形态先确认，禁止猜**：涉及商品/窗帘翻拍时，出图写词前必须先复述产品结构（双开帘 vs 卷帘、Back Tab 穿杆 vs 打褶、褶数与运动方式），把审美词翻译成可验证的光比/色温/景深/构图参数，等用户确认再动手。
+- **全通道禁词（防白烟雾废片）**：`common.py` 在 `art.py` 与全部 `gen_*.py` 入口统一拦截粉尘/光束/雾气词（`dust motes / floating particles / sunbeam / light rays / volumetric light / haze / mist / fog / smoke` 及中文同类词；显式否定如 `no haze` 放行）。`project.json` 设 `"profile": "curtain-tiktok"` 时自动追加洁净空气正向描述。
+- **TikTok 运营红线**：口播与画面禁折扣/促销、禁小黄车/`tap the cart`；无口播/无独白片不配 BGM（`profile: "curtain-tiktok"` 或 `audio_policy: "silent"` 时 `finish.py cut` 默认输出无音轨 `-an`，也支持 `--audio foley_only`）。
+- **交付物绝不覆盖**：`finish.py cut` 与 `compare` 默认自动递增 `_v2` / `_v3`，绝不覆盖旧成片。
 - **原片要问来源**：`project.json` 的 `source_rights` 问过用户再写（`own` / `licensed` / `public-domain` / `study-only`）。`study-only` 要讲明：别人的作品没有授权，成片不要公开发布或商用，责任在用户。
 - **新角色只能是**：AI 虚构角色、用户本人、本人明确同意的成年人。不做公众人物或"像某某"，不做未成年真人。用户给真人照片时先问是谁、有没有同意。
-- **原片里的人不带进新片**：关键帧重绘前默认把人换成灰模（`control.py people`）：灰色雕像，看得出姿势和朝向，认不出是谁，出图模型看不到原来的脸。不要为了省事关掉。
-- **用外部平台 = 上传**：重绘好的关键帧和提示词会传到用户选的那个平台，按它的条款保存和审核。开跑前告诉用户；画面里有用户本人或未公开的内容时，先问要不要改用本地的方式。
-- **花钱的事先报数**：按量计费的平台，开跑前把"几段、共多少秒"告诉用户，用户点头再跑；重跑某一段也一样。
-- **模型和平台各有各的协议**（能用的地区、能不能商用、要不要标注）：用哪个按哪个，替用户查一下再开工。公开发布要标明机器生成（`project.json` 写 `ai_label`）。
-- **不去水印、台标**，原片由用户自己提供文件。
-- **机器可能是共享的**：队列里有别人的任务时默认不跑，问过用户才加 `--allow-busy`；只停自己起的实例。机器地址、密钥只进用户配置，不写进工程文件、仓库和汇报。
+- **原片里的人不带进新片**：关键帧重绘前默认把人换成灰模（`control.py people`）。无 ComfyUI 做灰模时，不要把未同意的真人原帧直传外部平台，可改用 `"recompose": true` + 纯文字机位描述 + 自有定妆图。
+- **外部平台上传 & 付费双重确认 Gate**：开跑前必须列清「几段、共多少秒、接收平台、预估积分/CU、是否含真人/未公开素材」，经用户明确批准后再上传和提交：
+  - **Pika MCP**：先上传拿远端 URI，先不传 `max_credits` 拿报价等批准；首尾帧（`image_url` + `end_image_url`）与 `image_urls`/`video_urls` 互斥，绝不混传。
+  - **Renoise MCP**：严格按 `upload_files` → `estimate_cost`（等批准）→ `create_tasks` → `wait_tasks` → `download_results`。
+  - **Google Flow (`flow-mcp`)**：连续生成串行间隔 30–90 秒防风控；**遇到风控停下报告，绝不静默自动切付费通道**；Veo 成片可按需用无损去水印工具（如 `gwt --veo`）处理后再对齐，勿裁边。
+  - **Colab H3 (`colab-h3`)**：先 `gen.py run --dry-run` 预检，向用户报数获批后再传 `--confirm-boot` 一次性开机跑整批；结束后核实 `colab sessions` 清零。
+- **凭据不进仓库与配置回显**：机器地址、调度脚本路径写进 `~/.config/video-remake/config.json`（权限 600）；API 密钥只放独立 `chmod 600` 的 `env_file`，不进 `config.json` 与仓库。
+- **成片物理严审**：交付前必须原生看成片，并对人物/手部/布料物理交互段做慢放检查，不拿提示词文本当验收依据。
 
-## 第 0 步：环境，以及"用什么生成视频"
-`python3 $S/doctor.py`：查本机（ffmpeg、Pillow、出图用的 Codex CLI），并列出现在能用哪些方式生成视频。
+## 第 0 步：环境，以及"用什么生成图和视频"
+`python3 $S/doctor.py`：查本机（ffmpeg、Pillow、numpy、磁盘可用空间 ≥20 GiB、出图通道、已配置的视频引擎）。
 
-**用什么生成视频要问用户**（`AskUserQuestion`，不要猜，也不要默认哪一家）。用户的回答对应到 `project.json` 的 `"engine"`：
+### 生图通道选择
+- **MCP 通道（推荐：`flow-mcp` / `pika` / `renoise`）**：`configure.py --image-provider mcp`。跑 `python3 $S/art.py export` 导出 `qc/art_tasks.json`（**默认跳过 3:2 镜像垫边，直接按工程原比例出图**），由 Agent 调 `flow_generate_image` / `pika.create_image` / `pika.edit_image` / `renoise` 写到 `keys/raw/fNNNN.png` 或 `cast/<id>.png`，再跑 `python3 $S/art.py ingest` 校比例并刷新检验拼图。
+- **Codex CLI（原版默认）**：`art.py cast` / `art.py keys` 直接调用（支持 `configure.py --image-extra-args "-c model_provider=magpie"`）。
+- **自定义脚本**：`configure.py --image-provider command --image-command '...'`。
+
+### 视频生成方式（要问用户，不要猜）
+用户的回答对应到 `project.json` 的 `"engine"`：
 
 | 用户说 | `engine` | 怎么跑 |
 |---|---|---|
-| "我在某某平台的网页上生成" / 没有接口 / 先试试 | `manual` | 脚本给每段导出一个包（首帧、尾帧、提示词、说明），用户去生成，把片子放回包里，脚本收回来对齐。**任何平台都能用** |
-| "用某某平台的接口" / "用我本地的某某模型" | 自己起的名字 | 写一条能生成一段的命令，登记一次：`configure.py --engine <名字> --command '... {first} {last} {prompt_file} {seconds} {out}'`。命令怎么写、怎么帮用户写，见 `references/engines.md` |
-| "用我自己部署的 H3" | `h3` | 自带的适配：ComfyUI 上的 MiniMax H3，吃控制视频和段内锚点。`configure.py --host <ssh别名或local> --comfy-root <路径> --ports 8188`，部署见 `references/h3-setup.md` |
-| "用 Open Design 的接口" | `opendesign` | 自带的适配。密钥放环境变量 `OPENDESIGN_API_KEY` 或 `configure.py --od-env-file <文件>` |
+| "用 flow-mcp / pika / renoise MCP" 或 "网页手工生成" | `manual` | `gen.py run` 导出每段包 + `gen/pack/manifest.json` + 路由留痕 `gen/pack/routes.json`。Agent 按下表把每段分派给对应 MCP，成片放回 `gen/pack/<段>/result_<sig>.mp4`，再跑 `gen.py run` 自动校比例、去段尾停顿帧并对齐 24fps |
+| "用 Colab 跑 MiniMax H3 整批出片" | `colab-h3` | 纯首尾帧 FLF2V 批处理引擎（**不吃白模、不吃段内锚点**）。`configure.py --colab-runner /path/to/h3_colab_run.py --colab-gpu A100 --colab-fallback A100,L4`。一次开机跑全部待跑段，逐段核验回传（不轻信 `partial_done` 退出码 0）。15 秒快切片默认优先 `flow-mcp`/`pika`，需 H3 长镜批量时用它 |
+| "用某某平台的接口" / "本地命令行模型" | 自己起的名字 | `configure.py --engine <名字> --command '... {first} {last} {prompt_file} {seconds} {out}'`，细节见 `references/engines.md` |
+| "用我自己部署的 ComfyUI H3" | `h3` | 自带适配：吃控制视频和段内锚点。`configure.py --host <ssh别名或local> --comfy-root <路径> --ports 8188`，部署见 `references/h3-setup.md` |
+| "用 Open Design 的接口" | `opendesign` | 自带适配。密钥放 `OPENDESIGN_API_KEY` 或 `configure.py --od-env-file <文件>` |
+
+### 多通道推荐分工（`manual` + MCP 混用时）
+| 环节 | 优先通道 | 备选 | 说明 |
+|---|---|---|---|
+| 定妆图 / 角色三视图 | `flow_generate_image`（2K）或 `pika.character_creator` | `codex` / `renoise` | 写回 `cast/<id>.png` |
+| 关键帧重绘 | `flow_generate_image`（原生比例） | `pika.edit_image` / `codex` / `renoise` | 写回 `keys/raw/fNNNN.png` 后跑 `art.py ingest` |
+| 首尾帧视频段 | `flow_generate_video`（`veo-3.1-fast` 传 2 图首尾帧，或 `omni-1.2-flash` 3–15s 硬切段） | `pika.create_video` / `renoise` | 显式传 `aspect_ratio`（如 `"9:16"`），严禁依赖默认 `16:9`；每段记录写入 `gen/pack/routes.json` |
+| H3 长镜批量段 | `colab-h3`（整批 `--confirm-boot`） | 本地 `h3` | 审片返工攒齐多段再补跑，避免逐段开关机烧 CU |
 
 定了以后 `python3 $S/gen.py which` 会说这种方式**吃不吃控制视频和段内锚点**——它决定第 3 步怎么分段。`doctor.py --engine <名字>` 细查这一种。
 
-另一件要问的：**有没有一台装了 Depth Anything 3 和 SAM3 的 ComfyUI**（`configure.py --host ...`，和 `h3` 是同一份配置，不需要 H3 模型）。有：第 5 步能做深度白模、能把原片的人抠出来换灰模。没有：跳过第 5 步，`world.json` 写 `"people": "source"`——这时原片里的人会被出图模型看到，原片是没同意的真人就不要做。
+另一件要问的：**有没有一台装了 Depth Anything 3 和 SAM3 的 ComfyUI**（`configure.py --host ...`，和 `h3` 是同一份配置，不需要 H3 模型）。有：第 5 步能做深度白模、能把原片的人抠出来换灰模。没有：跳过第 5 步，`world.json` 写 `"people": "source"`——这时原片里的人会被出图模型看到，原片是没同意的真人就不要做（或改用 `"recompose": true`）。
 
 ## 工程目录
 ```

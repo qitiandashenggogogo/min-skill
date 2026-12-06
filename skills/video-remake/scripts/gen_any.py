@@ -22,11 +22,13 @@ manual（什么平台都行，网页也行）：
 import json, math, os, re, shlex, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from common import ROOT, FPS, project, size, load, opt, flag, engine, keyname
+from common import ROOT, FPS, project, size, load, opt, flag, engine, keyname, aspect_ratio_label, check_disk_space, load_env_file
 import segs
 
 P = project(); W, H = size(P); WORLD = load("world.json"); E = engine()
 STATE = ROOT / "gen/any_state.json"
+MANIFEST = ROOT / "gen/pack/manifest.json"
+ROUTES = ROOT / "gen/pack/routes.json"
 VIDEO = (".mp4", ".mov", ".webm", ".mkv", ".m4v")
 
 
@@ -50,42 +52,73 @@ def finish(t, st):
     raw, out = ROOT / f"gen/{t['id']}_raw.mp4", ROOT / f"gen/{t['id']}.mp4"
     if out.exists() and out.stat().st_mtime >= raw.stat().st_mtime and not flag("--retime"):
         print(f"  = {t['id']} 已有", flush=True); return
-    sp, cut = segs.retime(raw, out, t["len"], t["keep_tail"])
+    sp, cut = segs.retime(raw, out, t["len"], t["keep_tail"], target_size=(W, H))
     st.setdefault(t["id"], {})["speed"] = round(sp, 2); save_state(st)
     print(f"  ✓ {t['id']} → gen/{t['id']}.mp4" + (f"（{sp:.2f} 倍速" + (f"，去掉结尾停住的 {cut} 帧" if cut else "") + "）" if abs(sp - 1) > 0.02 or cut else ""), flush=True)
 
 
 # ---------------- manual ----------------
-def write_pack(t):
+def write_pack(t, sig=""):
     d = ROOT / f"gen/pack/{t['id']}"; d.mkdir(parents=True, exist_ok=True)
     for old in d.iterdir():                       # 上一版的首尾帧、锚点、参考图清掉；用户放进来的视频留着
         if old.suffix.lower() not in VIDEO or old.name == "control.mp4": old.unlink()
-    shutil.copy(t["first"], d / f"first{t['first'].suffix}"); shutil.copy(t["last"], d / f"last{t['last'].suffix}")
-    (d / "prompt.txt").write_text(t["prompt"] + "\n")
+    first_dst = d / f"first{t['first'].suffix}"; last_dst = d / f"last{t['last'].suffix}"
+    shutil.copy(t["first"], first_dst); shutil.copy(t["last"], last_dst)
+    (d / "prompt.txt").write_text(t["prompt"] + "\n", encoding="utf-8")
+    ar = aspect_ratio_label(W, H)
     lines = [f"段 {t['id']}：这一段在原片里是 {t['secs']:.2f} 秒（{t['len']} 帧）。",
-             f"1. 在你用的平台上选「首尾帧」模式：首帧 first{t['first'].suffix}，尾帧 last{t['last'].suffix}，提示词 prompt.txt，比例 {W // math.gcd(W, H)}:{H // math.gcd(W, H)}。",
+             f"1. 在你用的平台上选「首尾帧」模式：首帧 first{t['first'].suffix}，尾帧 last{t['last'].suffix}，提示词 prompt.txt，比例 {ar}（{W}x{H}）。",
              f"2. 时长选不短于 {t['secs']:.1f} 秒的最短一档（多出来的会变速对齐回去；比 {t['secs'] * segs.FAST:.0f} 秒还长就太多了）。",
-             "3. 生成的视频放进这个文件夹，文件名随便。然后再跑一次 gen.py run。"]
+             f"3. 生成的视频放进这个文件夹（建议命名 result_{sig}.mp4，防止晚到旧片串台）。然后再跑一次 gen.py run。"]
+    anchor_paths, ref_paths = [], []
     if t["control"]:
         shutil.copy(t["control"], d / "control.mp4")
         lines.append("可选：control.mp4 是原片这一段的深度白模。平台能吃控制视频（深度 / 视频转视频）时带上，动作和节奏会更贴原片。")
     for f in t["anchors"]:
         k = segs.key_file(f, W, H, WORLD)
-        if k: shutil.copy(k, d / f"anchor_{keyname(f)}{k.suffix}"); lines.append(f"可选：anchor_{keyname(f)}{k.suffix} 是这一段第 {(f - t['start']) / FPS:.2f} 秒的画面，平台支持中间帧时放上。")
+        if k:
+            dst = d / f"anchor_{keyname(f)}{k.suffix}"; shutil.copy(k, dst); anchor_paths.append(str(dst))
+            lines.append(f"可选：anchor_{keyname(f)}{k.suffix} 是这一段第 {(f - t['start']) / FPS:.2f} 秒的画面，平台支持中间帧时放上。")
     for p in t["refs"]:
-        shutil.copy(p, d / f"ref_{p.name}"); lines.append(f"可选：ref_{p.name} 是定妆图，平台支持参考图时带上。")
-    (d / "说明.txt").write_text("\n".join(lines) + "\n")
+        dst = d / f"ref_{p.name}"; shutil.copy(p, dst); ref_paths.append(str(dst))
+        lines.append(f"可选：ref_{p.name} 是定妆图，平台支持参考图时带上。")
+    (d / "说明.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"id": t["id"], "sig": sig, "secs": round(t["secs"], 3), "len": t["len"], "duration": t["duration"],
+            "aspect_ratio": ar, "width": W, "height": H, "pack_dir": str(d),
+            "first": str(first_dst), "last": str(last_dst), "refs": ref_paths, "anchors": anchor_paths,
+            "control": str(d / "control.mp4") if t["control"] else None, "prompt": t["prompt"],
+            "recommended_output": str(d / f"result_{sig}.mp4")}
 
 
-def incoming(sid):
-    """用户放进包里的片子（最新的一个）"""
+def incoming(sid, sig=None, min_mtime=0.0):
+    """用户或 MCP 放进包里的片子：优先精确匹配 result_<sig>.*，否则取最新且不早于本次包创建时间的片子（防晚到旧片串台）。"""
     d = ROOT / f"gen/pack/{sid}"
-    fs = [p for p in d.iterdir() if p.suffix.lower() in VIDEO and p.name != "control.mp4"] if d.exists() else []
-    return max(fs, key=lambda p: p.stat().st_mtime) if fs else None
+    if not d.exists(): return None
+    fs = [p for p in d.iterdir() if p.suffix.lower() in VIDEO and p.name != "control.mp4"]
+    if not fs: return None
+    if sig:
+        exact = [p for p in fs if p.stem == f"result_{sig}"]
+        if exact: return max(exact, key=lambda p: p.stat().st_mtime)
+    fresh = [p for p in fs if p.stat().st_mtime >= min_mtime - 0.5]
+    return max(fresh, key=lambda p: p.stat().st_mtime) if fresh else None
+
+
+def save_manifest_and_routes(entries):
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    MANIFEST.write_text(json.dumps({"project_size": [W, H], "aspect_ratio": aspect_ratio_label(W, H),
+                                    "fps": FPS, "profile": P.get("profile"), "segments": entries},
+                                   ensure_ascii=False, indent=2), encoding="utf-8")
+    prev = json.loads(ROUTES.read_text(encoding="utf-8")) if ROUTES.exists() else {}
+    routes = {}
+    for e in entries:
+        old = prev.get(e["id"], {})
+        routes[e["id"]] = old if old.get("sig") == e["sig"] else {"sig": e["sig"], "backend": "unassigned", "job_id": ""}
+    ROUTES.write_text(json.dumps(routes, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def run_manual(T, redo):
-    st = load_state(); waiting = []
+    check_disk_space()
+    st = load_state(); waiting = []; entries = []
     for t in T:
         sig = segs.sig_of(t); rec = st.get(t["id"], {}); raw = ROOT / f"gen/{t['id']}_raw.mp4"
         if rec.get("sig") != sig or t["id"] in redo:
@@ -95,28 +128,36 @@ def run_manual(T, redo):
                 while inc:
                     (ROOT / "gen/_old").mkdir(parents=True, exist_ok=True)
                     inc.rename(ROOT / f"gen/_old/{t['id']}_pack_{time.strftime('%m%d_%H%M%S')}_{inc.name}"); inc = incoming(t["id"])
-            write_pack(t); st[t["id"]] = {"sig": sig, "at": time.strftime("%F %T")}; save_state(st)
+            entry = write_pack(t, sig=sig)
+            st[t["id"]] = {"sig": sig, "at": time.strftime("%F %T"), "pack_ts": time.time()}; save_state(st)
             if stale: print(f"  ↻ {t['id']} 的关键帧或提示词变了：包已重写，旧片子在 gen/_old/", flush=True)
-        inc = incoming(t["id"])
+        else:
+            d = ROOT / f"gen/pack/{t['id']}"
+            entry = {"id": t["id"], "sig": sig, "secs": round(t["secs"], 3), "len": t["len"], "duration": t["duration"],
+                     "aspect_ratio": aspect_ratio_label(W, H), "width": W, "height": H, "pack_dir": str(d),
+                     "first": str(d / f"first{t['first'].suffix}"), "last": str(d / f"last{t['last'].suffix}"),
+                     "refs": [str(d / f"ref_{p.name}") for p in t["refs"]],
+                     "anchors": [str(d / f"anchor_{keyname(f)}{segs.key_file(f, W, H, WORLD).suffix}") for f in t["anchors"] if segs.key_file(f, W, H, WORLD)],
+                     "control": str(d / "control.mp4") if t["control"] else None, "prompt": t["prompt"],
+                     "recommended_output": str(d / f"result_{sig}.mp4")}
+        entries.append(entry)
+        inc = incoming(t["id"], sig=sig, min_mtime=st[t["id"]].get("pack_ts", 0.0))
         if inc and (not raw.exists() or inc.stat().st_mtime > raw.stat().st_mtime): shutil.copy(inc, raw)
         if raw.exists(): finish(t, st)
         else: waiting.append(t)
+    save_manifest_and_routes(entries)
     for t in T:
         for m in segs.notes(t, E): print(f"  ⚠ 段 {t['id']}：{m}", flush=True)
     if waiting:
-        print(f"\n还差 {len(waiting)} 段（共 {sum(t['secs'] for t in waiting):.0f} 秒的画面）。每段一个包，照里面的 说明.txt 做：")
+        print(f"\n还差 {len(waiting)} 段（共 {sum(t['secs'] for t in waiting):.0f} 秒的画面）。清单已写 gen/pack/manifest.json（路由留痕 gen/pack/routes.json）：")
         for t in waiting: print(f"  gen/pack/{t['id']}/   {t['secs']:.2f} 秒")
-        print("片子放回各自的包里后，再跑一次 gen.py run。")
+        print("片子放回各自的包里后（建议命名 result_<sig>.mp4），再跑一次 gen.py run。")
     else: print("各段都齐了：finish.py cut")
 
 
 # ---------------- 自己接的命令 ----------------
 def load_env():
-    env = dict(os.environ); f = E.get("env_file")
-    if f and Path(f).expanduser().exists():
-        for m in re.finditer(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]?([^'\"\n]*)['\"]?\s*$", Path(f).expanduser().read_text(), re.M):
-            env.setdefault(m[1], m[2])
-    return env
+    return load_env_file(E.get("env_file"))
 
 
 def argv_for(t, out):
@@ -139,6 +180,7 @@ def one(t, env):
 
 
 def run_command(T, redo):
+    check_disk_space()
     st = load_state(); todo = []; env = load_env()
     for t in T:
         t["sig"] = segs.sig_of(t, E["name"], E["command"], P.get("model", "")); rec = st.get(t["id"], {}); raw = ROOT / f"gen/{t['id']}_raw.mp4"
@@ -163,7 +205,15 @@ def run_command(T, redo):
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd == "print": segs.show(tasks([a for a in sys.argv[2:] if not a.startswith("--")]), E)
+    if cmd == "print":
+        T = tasks([a for a in sys.argv[2:] if not a.startswith("--")])
+        if flag("--json"):
+            out = [{**t, "first": str(t["first"]), "last": str(t["last"]),
+                    "refs": [str(p) for p in t["refs"]], "control": str(t["control"]) if t["control"] else None,
+                    "aspect_ratio": aspect_ratio_label(W, H), "sig": segs.sig_of(t)} for t in T]
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            segs.show(T, E)
     elif cmd == "run":
         redo = set(opt("--redo", "").split(",")) - {""}; T = tasks(redo)
         sys.exit(1 if (run_manual if E["type"] == "manual" else run_command)(T, redo) else 0)

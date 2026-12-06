@@ -1,7 +1,7 @@
 """回归测试：不需要显卡、不连任何机器和平台、不调出图。用 ffmpeg 生成一段测试视频，跑通拆片 → 分段校验 → 各种生成方式 → 拼片 → 节点图。
 在本 skill 目录下跑：python3 -m pytest tests
 """
-import json, os, shutil, subprocess, sys
+import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 import pytest
 
@@ -9,8 +9,10 @@ S = Path(__file__).resolve().parent.parent / "scripts"
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="没有 ffmpeg")
 
 
-def run(proj, script, *args, ok=True):
-    env = {**os.environ, "VIDEO_REMAKE_CONFIG": str(proj / "user_config.json")}
+def run(proj, script, *args, ok=True, extra_env=None):
+    env = {**os.environ, "VIDEO_REMAKE_CONFIG": str(proj / "user_config.json"), "VIDEO_REMAKE_ALLOW_LOW_DISK": "1"}
+    if extra_env:
+        env.update(extra_env)
     r = subprocess.run([sys.executable, str(S / script), *args], cwd=proj, capture_output=True, text=True, env=env)
     if ok: assert r.returncode == 0, r.stdout + r.stderr
     return r
@@ -242,3 +244,158 @@ def test_recompose_prompt(proj):
     use(proj, "manual")
     out = run(proj, "art.py", "keys", "--dry", "--only", "72").stdout
     assert "Create a NEW frame" in out and "e72" in out
+
+
+# ---------------- 增强层：禁词、磁盘门禁、MCP 导出回收、比例校验、静音/不覆盖、Colab H3 ----------------
+def test_forbidden_atmosphere_words_guard(proj):
+    use(proj, "manual")
+    W = json.loads((proj / "world.json").read_text())
+    W["setting"] = "morning room with golden sunbeam and light haze"
+    (proj / "world.json").write_text(json.dumps(W))
+    r1 = run(proj, "art.py", "export", ok=False)
+    assert r1.returncode != 0 and "sunbeam" in r1.stderr and "haze" in r1.stderr
+    r2 = run(proj, "gen.py", "print", ok=False)
+    assert r2.returncode != 0 and "sunbeam" in r2.stderr
+    # 本地 h3 路径同样受控（不依赖 segs）
+    P = json.loads((proj / "project.json").read_text()); P["engine"] = "h3"
+    (proj / "project.json").write_text(json.dumps(P))
+    (proj / "plan.json").write_text(json.dumps({
+        "segments": [{"id": "A", "start": 0, "len": 124, "desc": "soft mist over window"}],
+        "keys": [{"f": 0, "edit": "e0"}, {"f": 123, "edit": "e123"}]}))
+    r3 = run(proj, "gen.py", "print", ok=False)
+    assert r3.returncode != 0 and "mist" in r3.stderr
+    # 显式否定词放行（no haze / 无雾气）
+    W["setting"] = "clean bright bedroom, no haze, no floating particles, 无雾气"
+    (proj / "world.json").write_text(json.dumps(W))
+    (proj / "plan.json").write_text(json.dumps({
+        "segments": [{"id": "A", "start": 0, "len": 124, "desc": "clean air, no mist"}],
+        "keys": [{"f": 0, "edit": "e0"}, {"f": 123, "edit": "e123"}]}))
+    run(proj, "gen.py", "print")
+
+
+def test_disk_space_guard(proj):
+    r = run(proj, "prep.py", "ref", ok=False, extra_env={"VIDEO_REMAKE_ALLOW_LOW_DISK": "0", "VIDEO_REMAKE_MIN_DISK_GB": "999999"})
+    assert r.returncode != 0 and "磁盘可用空间不足" in r.stderr
+
+
+def test_art_export_and_ingest_native_aspect(proj):
+    use(proj, "manual")
+    for p in (proj / "keys/new").glob("*.png"): p.unlink()
+    out = run(proj, "art.py", "export").stdout
+    assert "qc/art_tasks.json" in out and "垫边 关" in out
+    tasks = json.loads((proj / "qc/art_tasks.json").read_text())["tasks"]
+    key_tasks = [t for t in tasks if t["kind"] == "key"]
+    assert len(key_tasks) == 4 and all(t["padded"] is False for t in key_tasks)
+    assert all("mirrored padding" not in t["prompt"] for t in key_tasks)
+    from PIL import Image
+    # 故意喂入错误方向（竖图 192x320 进横屏 320x192 工程）必须被拦
+    (proj / "keys/raw").mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (192, 320), (80, 120, 160)).save(proj / "keys/raw/f0000.png")
+    bad = run(proj, "art.py", "ingest", "--only", "0", ok=False)
+    assert bad.returncode != 0 and "比例错配" in bad.stderr
+    # 换成正确比例 640x384（与 320x192 同比例）应成功回收到 keys/new/
+    for k in key_tasks:
+        Image.new("RGB", (640, 384), (40, 180, 90)).save(k["raw_out"])
+    out2 = run(proj, "art.py", "ingest").stdout
+    assert "已回收 4 张关键帧" in out2 and Image.open(proj / "keys/new/f0000.png").size == (320, 192)
+
+
+def test_manual_manifest_routes_stale_and_ratio_guard(proj):
+    use(proj, "manual")
+    jout = run(proj, "gen.py", "print", "--json").stdout
+    items = json.loads(jout)
+    assert len(items) == 2 and items[0]["aspect_ratio"] == "16:9"
+    run(proj, "gen.py", "run")
+    manifest = json.loads((proj / "gen/pack/manifest.json").read_text())
+    routes = json.loads((proj / "gen/pack/routes.json").read_text())
+    assert len(manifest["segments"]) == 2 and "A" in routes and routes["A"]["backend"] == "unassigned"
+    # 模拟晚到的旧片（mtime 早于 pack 创建时间）应被忽略
+    stale_vid = proj / "gen/pack/A/late_old.mp4"
+    clip(stale_vid, 4)
+    old_ts = time.time() - 3600
+    os.utime(stale_vid, (old_ts, old_ts))
+    assert "还差 2 段" in run(proj, "gen.py", "run").stdout
+    # 模拟横竖屏错配（竖屏 192x320 喂给 320x192 工程）应报错
+    wrong_ratio = proj / "gen/pack/A/wrong.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=192x320:rate=25:duration=4",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(wrong_ratio)], check=True)
+    r_bad = run(proj, "gen.py", "run", ok=False)
+    assert r_bad.returncode != 0 and "比例错配" in r_bad.stderr
+    wrong_ratio.unlink()
+    # 放入匹配 sig 的正确比例视频
+    sig_a = manifest["segments"][0]["sig"]
+    sig_b = manifest["segments"][1]["sig"]
+    clip(proj / f"gen/pack/A/result_{sig_a}.mp4", 4, hold=0.3)
+    clip(proj / f"gen/pack/B/result_{sig_b}.mp4", 3)
+    assert "各段都齐了" in run(proj, "gen.py", "run").stdout
+
+
+def test_finish_silent_missing_audio_and_versioning(proj):
+    use(proj, "manual")
+    P = json.loads((proj / "project.json").read_text())
+    P["profile"] = "curtain-tiktok"
+    (proj / "project.json").write_text(json.dumps(P))
+    # 两段都无音轨（模拟部分 MCP/Veo 输出）
+    clip(proj / "gen/A.mp4", 73 / 24, fps=24)
+    clip(proj / "gen/B.mp4", 49 / 24, fps=24)
+    # 1. profile=curtain-tiktok 默认出 silent（无音轨），且干净 air 描述生效
+    pout = run(proj, "gen.py", "print").stdout
+    assert "The air is perfectly clean" in pout
+    out1 = run(proj, "finish.py", "cut").stdout
+    assert "声音：silent" in out1 and (proj / "out/t.mp4").exists()
+    # 校验确实没有音轨
+    info = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(proj / "out/t.mp4")], capture_output=True, text=True).stderr
+    assert "Audio:" not in info
+    # 2. 再次 cut（--audio gen，面对无音轨输入段用 anullsrc 兜底不崩，且自动写 t_v2.mp4 不覆盖 t.mp4）
+    out2 = run(proj, "finish.py", "cut", "--audio", "gen").stdout
+    assert "out/t_v2.mp4" in out2 and (proj / "out/t.mp4").exists() and (proj / "out/t_v2.mp4").exists()
+    info2 = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(proj / "out/t_v2.mp4")], capture_output=True, text=True).stderr
+    assert "Audio:" in info2
+
+
+def test_colab_h3_batch_gate_and_partial_fail(proj, tmp_path):
+    # 造一个可控的伪 h3_colab_run.py（支持 --dry-run，实跑时第 1 次故意只产第 1 段并返回退出码 0 模拟 partial_done）
+    runner = tmp_path / "fake_h3_colab_run.py"
+    flag_file = tmp_path / "run_count.txt"
+    runner.write_text(f"""#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+batch = Path(args[args.index('--batch') + 1])
+out_dir = Path(args[args.index('--out-dir') + 1])
+if '--dry-run' in args:
+    data = json.loads(batch.read_text())
+    print('DRY_OK jobs=' + str(len(data['jobs'])))
+    sys.exit(0)
+out_dir.mkdir(parents=True, exist_ok=True)
+n = int(Path({str(flag_file)!r}).read_text()) + 1 if Path({str(flag_file)!r}).exists() else 1
+Path({str(flag_file)!r}).write_text(str(n))
+jobs = json.loads(batch.read_text())['jobs']
+limit = 1 if n == 1 else len(jobs)
+for j in jobs[:limit]:
+    dst = out_dir / (j['stem'] + '_flf2v_v1.mp4')
+    secs = max(1.0, j['frames'] / 24.0)
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi',
+                    '-i', f"testsrc2=size={{j['width']}}x{{j['height']}}:rate=24:duration={{secs:.3f}}",
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(dst)], check=True)
+sys.exit(0)
+""", encoding="utf-8")
+    use(proj, "colab-h3", {"colab_h3": {"runner_path": str(runner), "gpu": "A100"}})
+    assert "不吃控制视频，不吃段内锚点" in run(proj, "gen.py", "which").stdout
+    pjson = json.loads(run(proj, "gen.py", "print", "--json").stdout)
+    assert pjson["total_segments"] == 2 and pjson["segments"][0]["gen_frames"] == 73  # 73 = 17*4+5
+    assert "<Picture 1>" in pjson["segments"][0]["prompt"]
+    # 1. 不带 --confirm-boot 必须拦截（退出码 2）
+    r_gate = run(proj, "gen.py", "run", ok=False)
+    assert r_gate.returncode == 2 and "--confirm-boot" in r_gate.stdout
+    # 2. --dry-run 放行并调用 runner 预检
+    assert "DRY_OK jobs=2" in run(proj, "gen.py", "run", "--dry-run").stdout
+    # 3. 第 1 次实跑模拟 partial_done（runner 退出 0 但缺段 B）：适配器必须返回非 0，且段 A 已安全落袋
+    r_part = run(proj, "gen.py", "run", "--confirm-boot", ok=False)
+    assert r_part.returncode == 1 and "缺失/失败：['B']" in r_part.stdout and (proj / "gen/A.mp4").exists()
+    # 4. 重跑只补跑缺的段 B（batch 清单里只有 1 条）并全部完成
+    out_ok = run(proj, "gen.py", "run", "--confirm-boot").stdout
+    assert "已有（sig 一致）" in out_ok and (proj / "gen/B.mp4").exists()
+    assert frames(proj / "gen/A.mp4") == 73 and frames(proj / "gen/B.mp4") == 49
+    batch_after = json.loads((proj / "gen/colab_h3_batch.json").read_text())
+    assert len(batch_after["jobs"]) == 1 and batch_after["jobs"][0]["stem"].startswith("B_")

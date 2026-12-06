@@ -18,4 +18,4 @@ MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyrig
 | [Codex CLI](https://github.com/openai/codex) | 出图 | 见其仓库和你的账号条款 | 用户自行安装 |
 | Open Design 媒体接口 | 视频生成（`engine: opendesign`，可选）| 见其服务条款和你的账号条款 | 按量计费的在线服务；本仓库只有调用它的代码（`scripts/gen_od.py`），与其没有关联 |
 
-连接 H3 的代码（`scripts/h3_client.py`、`configure.py`、`templates/start_comfy.sh`）来自本仓库的 copy-kakasi，后者演化自 [limin112/moss-koubo](https://github.com/limin112/moss-koubo)（MIT），再往上 fork 自 [andyhuo520/digital-human-koubo](https://github.com/andyhuo520/digital-human-koubo)（MIT）。
+连接 H3 的代码（`scripts/h3_client.py`、`configure.py`、`templates/start_comfy.sh`）来自上游 [limin112/min-skill](https://github.com/limin112/min-skill)（MIT）的 `copy-kakasi`，后者演化自 [limin112/moss-koubo](https://github.com/limin112/moss-koubo)（MIT），再往上 fork 自 [andyhuo520/digital-human-koubo](https://github.com/andyhuo520/digital-human-koubo)（MIT）。本版本在 MIT 协议下基于上游 `video-remake` 增强了 MCP 导出回收契约、Colab H3 批量适配、禁词/磁盘/比例门禁与无音轨交付档。

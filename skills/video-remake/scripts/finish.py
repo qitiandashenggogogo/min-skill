@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
 """拼成片。在工程根目录跑。
 
-  python3 finish.py cut [--audio source|gen|mix] [--tag t1]    各段接起来（相邻两段共用的那一帧只留一次）+ 配音轨 → out/<title>.mp4
-  python3 finish.py compare [--depth|--no-depth] [--labels "A,B"]  对照版。生成时用了控制视频（白模）的：原片 | 白模 | 成片 → out/<title>_对照.mp4；
-                                                                没用的：原片 | 成片 → out/<title>_对照_左右.mp4。--depth / --no-depth 自己指定。--labels 给每一屏左上角打标记
+  python3 finish.py cut [--audio source|gen|mix|silent|foley_only] [--tag t1] [--overwrite]
+                                                                各段接起来（共用首帧只留一次）+ 配音轨 → out/<title>.mp4（已有则自动递增 _v2/_v3，绝不覆盖）
+  python3 finish.py compare [--depth|--no-depth] [--labels "A,B"]  对照版（取最新一版成片）
   python3 finish.py seams                                       每个接缝前后两帧并排 → qc/seams.jpg（看接缝跳不跳）
   python3 finish.py strip [--step 12]                           成片每 N 帧一格，和原片上下对照 → qc/result_*.jpg
 
---audio：source = 用原片的声音（默认，节奏和原片完全一致）；gen = 用视频模型自己生成的声音；mix = 两个叠在一起（原片为主）。
+--audio：
+  source     = 用原片的声音（默认，兼容原版；project.json 的 audio_policy 或 profile="curtain-tiktok" 可切换默认档）；
+  silent     = 无音轨（-an），适合 TikTok 无口播零 BGM 成片（发布时在 App 内选商业音乐）；
+  foley_only = 等价于 gen，仅保留视频模型生成的环境/动作拟音（缺音轨的段自动补静音防报错）；
+  gen        = 用视频模型自己生成的声音；
+  mix        = 原片与模型声音叠在一起。
 """
-import sys
+import re, sys
 from pathlib import Path
-from common import ROOT, FPS, project, size, plan, keyname, ffmpeg, probe, sheet, opt, flag, engine
+from common import ROOT, FPS, project, size, plan, keyname, ffmpeg, probe, sheet, opt, flag, engine, next_version_path
 
 P = project(); W, H = size(P); D = plan(); SEGS = D["segments"]
 TAG = opt("--tag", "")
 OW, OH = P.get("out_size", [W * 2 if W * 2 <= 1920 else W, H * 2 if W * 2 <= 1920 else H])
 OUT = ROOT / "out"; TITLE = P.get("title", "remake")
 T0 = SEGS[0]["start"]                 # 工程可以只翻拍原片中间的一截：对照、配音都从这一帧算起
-FINAL = OUT / f"{TITLE}{'_' + TAG if TAG else ''}.mp4"
+BASE_FINAL = OUT / f"{TITLE}{'_' + TAG if TAG else ''}.mp4"
+
+
+def latest_final():
+    """找到最新一版成片（兼容 out/<title>.mp4 及 _v2/_v3 递增版本）。"""
+    stem = BASE_FINAL.stem
+    pat = re.compile(rf"^{re.escape(stem)}(?:_v(\d+))?$")
+    cands = [p for p in OUT.glob(f"{stem}*.mp4") if pat.match(p.stem)] if OUT.exists() else []
+    if not cands:
+        return BASE_FINAL
+    return max(cands, key=lambda p: (int(pat.match(p.stem).group(1) or 1), p.stat().st_mtime))
 
 
 def seg_file(s):
@@ -32,39 +47,57 @@ def do_cut():
     files = [seg_file(s) for s in SEGS]
     miss = [s["id"] for s, f in zip(SEGS, files) if not f]
     if miss: sys.exit(f"这些段还没生成：{miss}（gen.py run）")
-    OUT.mkdir(exist_ok=True); mode = opt("--audio", "source")
+    OUT.mkdir(exist_ok=True)
+    default_mode = P.get("audio_policy") or ("silent" if P.get("profile") == "curtain-tiktok" else "source")
+    raw_mode = opt("--audio", default_mode)
+    if raw_mode not in ("source", "gen", "mix", "silent", "foley_only"):
+        sys.exit(f"不支持的 --audio 档位：{raw_mode}（可选 source / gen / mix / silent / foley_only）")
+    mode = "gen" if raw_mode == "foley_only" else raw_mode
     src_audio = ROOT / "ref/audio.wav"
-    if mode in ("source", "mix") and not src_audio.exists(): print("原片没有音轨，改用视频模型生成的声音"); mode = "gen"
+    if mode in ("source", "mix") and not src_audio.exists():
+        print("原片没有音轨，改用 silent（无音轨）" if P.get("profile") == "curtain-tiktok" else "原片没有音轨，改用视频模型生成的声音")
+        mode = "silent" if P.get("profile") == "curtain-tiktok" else "gen"
     args, fc, va, aa = [], [], [], []
     for i, (s, f) in enumerate(zip(SEGS, files)):
         args += ["-i", f]; skip = 1 if i and not s.get("cut") else 0     # 和上一段共用的首帧丢掉
         fc.append(f"[{i}:v]trim=start_frame={skip}:end_frame={s['len']},setpts=PTS-STARTPTS,scale={OW}:{OH}:flags=lanczos[v{i}]"); va.append(f"[v{i}]")
-        if mode != "source":
-            fc.append(f"[{i}:a]atrim=start={skip / FPS}:end={s['len'] / FPS},asetpts=PTS-STARTPTS[a{i}]"); aa.append(f"[a{i}]")
+        if mode in ("gen", "mix"):
+            dur = (s["len"] - skip) / FPS
+            if probe(f)["audio"]:
+                fc.append(f"[{i}:a]atrim=start={skip / FPS}:end={s['len'] / FPS},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo[a{i}]")
+            else:
+                fc.append(f"anullsrc=r=48000:cl=stereo:d={dur:.4f}[a{i}]")
+            aa.append(f"[a{i}]")
     fc.append(f"{''.join(va)}concat=n={len(va)}:v=1:a=0[v]")
-    n = len(files); amap = []
-    if mode != "source": fc.append(f"{''.join(aa)}concat=n={len(aa)}:v=0:a=1[ag]")
-    if mode in ("source", "mix"): args += ["-ss", f"{T0 / FPS:.4f}", "-i", src_audio]
-    if mode == "source": amap = ["-map", f"{n}:a"]
-    elif mode == "gen": amap = ["-map", "[ag]"]
-    else: fc.append(f"[{n}:a]volume=1.0[as];[ag]volume=0.5[ag2];[as][ag2]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.93[a]"); amap = ["-map", "[a]"]
+    n = len(files); amap = []; acodec = []
+    if mode == "silent":
+        acodec = ["-an"]
+    else:
+        if mode != "source": fc.append(f"{''.join(aa)}concat=n={len(aa)}:v=0:a=1[ag]")
+        if mode in ("source", "mix"): args += ["-ss", f"{T0 / FPS:.4f}", "-i", src_audio]
+        if mode == "source": amap = ["-map", f"{n}:a"]
+        elif mode == "gen": amap = ["-map", "[ag]"]
+        else: fc.append(f"[{n}:a]volume=1.0[as];[ag]volume=0.5[ag2];[as][ag2]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.93[a]"); amap = ["-map", "[a]"]
+        acodec = ["-c:a", "aac", "-b:a", "192k", "-shortest"]
     label = P.get("ai_label")
     meta = ["-metadata", f"comment={label}"] if label else []
+    target = BASE_FINAL if flag("--overwrite") else next_version_path(BASE_FINAL)
     ffmpeg(*args, "-filter_complex", ";".join(fc), "-map", "[v]", *amap, "-r", str(FPS), "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-b:a", "192k", "-shortest", *meta, FINAL)
-    i = probe(FINAL); total = sum(s["len"] for s in SEGS) - sum(1 for k, s in enumerate(SEGS) if k and not s.get("cut"))
-    print(f"✓ {FINAL.relative_to(ROOT)}：{i['duration']:.2f} 秒（应为 {total} 帧 = {total / FPS:.2f} 秒），{i['w']}x{i['h']}，声音：{mode}，{FINAL.stat().st_size / 1e6:.1f} MB")
+           *acodec, *meta, target)
+    i = probe(target); total = sum(s["len"] for s in SEGS) - sum(1 for k, s in enumerate(SEGS) if k and not s.get("cut"))
+    print(f"✓ {target.relative_to(ROOT)}：{i['duration']:.2f} 秒（应为 {total} 帧 = {total / FPS:.2f} 秒），{i['w']}x{i['h']}，声音：{raw_mode}，{target.stat().st_size / 1e6:.1f} MB")
 
 
 def do_compare():
-    if not FINAL.exists(): sys.exit("先跑 finish.py cut")
+    fin = latest_final()
+    if not fin.exists(): sys.exit("先跑 finish.py cut")
     cutv = f"trim=start_frame={T0},setpts=PTS-STARTPTS,"
     used = bool((engine(need=False) or {}).get("control"))                      # 生成时白模有没有当控制用：没用的话放在中间会让人误会
     three = (ROOT / "ctrl/depth.mp4").exists() and (flag("--depth") or (used and not flag("--no-depth")))
     pw = 640 if three else 960
     ins = ["-i", ROOT / "ref/ref.mp4"]; parts = [f"[0:v]{cutv}scale={pw}:-2[a]"]; n = 2
     if three: ins += ["-i", ROOT / "ctrl/depth.mp4"]; parts.append(f"[1:v]{cutv}scale={pw}:-2[b]"); n = 3
-    ins += ["-i", FINAL]; parts.append(f"[{n - 1}:v]scale={pw}:-2[c]")
+    ins += ["-i", fin]; parts.append(f"[{n - 1}:v]scale={pw}:-2[c]")
     labels = [x.strip() for x in opt("--labels", "").split(",") if x.strip()]      # --labels "原片,成片"：每一屏左上角打一个标记
     if labels and len(labels) != n: sys.exit(f"--labels 要 {n} 个，用逗号隔开（现在是 {len(labels)} 个）")
     parts.append(("[a][b][c]" if n == 3 else "[a][c]") + f"hstack=inputs={n}[v{'0' if labels else ''}]")
@@ -78,8 +111,10 @@ def do_compare():
             d.text((i * pw + m + px - x0, m + py - y0), t, font=f, fill=(255, 255, 255, 255))
         (ROOT / "qc/tmp").mkdir(parents=True, exist_ok=True); lp = ROOT / "qc/tmp/compare_labels.png"; L.save(lp)
         ins += ["-i", lp]; parts.append(f"[v0][{n}:v]overlay=0:0[v]")
-    o = OUT / f"{TITLE}{'_' + TAG if TAG else ''}_对照{'' if three else '_左右'}{'_标注' if labels else ''}.mp4"
-    ffmpeg(*ins, "-filter_complex", ";".join(parts), "-map", "[v]", "-map", f"{n - 1}:a?", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", o)
+    base_cmp = OUT / f"{TITLE}{'_' + TAG if TAG else ''}_对照{'' if three else '_左右'}{'_标注' if labels else ''}.mp4"
+    o = base_cmp if flag("--overwrite") else next_version_path(base_cmp)
+    amap = ["-map", f"{n - 1}:a?", "-c:a", "aac"] if probe(fin)["audio"] else ["-an"]
+    ffmpeg(*ins, "-filter_complex", ";".join(parts), "-map", "[v]", *amap, "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-shortest", o)
     print(f"✓ {o.relative_to(ROOT)}（左原片 · {'中白模 · ' if n == 3 else ''}右成片）")
 
 
@@ -101,11 +136,12 @@ def do_seams():
 
 
 def do_strip():
-    if not FINAL.exists(): sys.exit("先跑 finish.py cut")
-    step = int(opt("--step", "12")); n = round(probe(FINAL)["duration"] * FPS); t = ROOT / "qc/tmp"; t.mkdir(parents=True, exist_ok=True)
+    fin = latest_final()
+    if not fin.exists(): sys.exit("先跑 finish.py cut")
+    step = int(opt("--step", "12")); n = round(probe(fin)["duration"] * FPS); t = ROOT / "qc/tmp"; t.mkdir(parents=True, exist_ok=True)
     fr = list(range(0, n, step))
     for f in fr:
-        frame(ROOT / "ref/ref.mp4", f + T0, t / f"s_{keyname(f)}.png"); frame(FINAL, f, t / f"r_{keyname(f)}.png")
+        frame(ROOT / "ref/ref.mp4", f + T0, t / f"s_{keyname(f)}.png"); frame(fin, f, t / f"r_{keyname(f)}.png")
     per = 8
     for j in range(0, len(fr), per * 3):
         rows = []

@@ -9,7 +9,8 @@ skill 不绑定任何视频模型或平台。它交给生成这一步的东西�
 
 | `engine` | 是什么 | 首尾帧 | 控制视频 | 段内锚点 | 要配置什么 |
 |---|---|---|---|---|---|
-| `manual` | 导出包，用户自己去任何平台生成，把片子放回来 | ✓ | 包里带着，用不用看平台 | 包里带着 | 不用 |
+| `manual` | 导出包 + `gen/pack/manifest.json`，适配 **flow-mcp / pika / renoise MCP** 或任何网页平台 | ✓ | 包里带着，用不用看平台 | 包里带着 | 不用 |
+| `colab-h3` | 自带的适配：本机 Colab MiniMax H3 批量调度（纯 FLF2V，一次开机跑整批） | ✓ | ✗ | ✗ | `configure.py --colab-runner` |
 | 自己起的名字 | 一条命令：任何平台的接口、本地模型 | ✓ | 命令里写了 `{control}` 就算 | ✗ | `configure.py --engine` |
 | `h3` | 自带的适配：自己部署的 MiniMax H3（ComfyUI）| ✓ | ✓ | ✓ | `configure.py --host`，见 `h3-setup.md` |
 | `opendesign` | 自带的适配：Open Design 媒体接口上的视频模型 | ✓ | ✗ | ✗ | 密钥 |

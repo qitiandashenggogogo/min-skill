@@ -2,9 +2,10 @@
 每段要什么（首帧、尾帧、提示词、生成几秒）→ 拿回来的片段变速对齐到这一段在原片里的长度。和具体平台无关。"""
 import hashlib, subprocess, sys
 from pathlib import Path
-from common import ROOT, FPS, plan, keyname, flag, only, ffmpeg, probe
+from common import ROOT, FPS, plan, project, keyname, flag, only, ffmpeg, probe, check_forbidden_prompts
 
 CAM_DEFAULT = "The camera move is smooth and continuous."
+CLEAN_AIR = "The air is perfectly clean and crystal clear with absolutely nothing floating."
 FAST, SLOW = 2.5, 0.5        # 生成的片段比原片这一段长这么多倍 / 短到这个比例时，变速后动作会显得急 / 拖
 
 
@@ -48,9 +49,10 @@ def flow_of(i, segs):
     return " ".join(out)
 
 
-def prompt_for(s, world, flow=""):
+def prompt_for(s, world, flow="", profile=None):
+    clean = f" {CLEAN_AIR}" if (profile == "curtain-tiktok" or world.get("clean_air")) else ""
     return (f"{style_of(s, world)}. One continuous unbroken shot with no cuts. The video begins exactly on the first-frame image and ends exactly on the last-frame image. "
-            f"{s.get('cam', CAM_DEFAULT)} {s.get('desc', '')} {flow} "
+            f"{s.get('cam', CAM_DEFAULT)} {s.get('desc', '')} {flow}{clean} "
             "People, costumes, props and buildings keep the look they have in the first and last frames. Nobody speaks. "
             "No subtitles, captions, logos, watermarks or on-screen text of any kind appear. "
             f"Sound: {s.get('sound', world.get('sound', 'natural ambience that fits the scene'))} No music.").replace("  ", " ")
@@ -64,7 +66,8 @@ def pick(values, want):
 
 def tasks(E, W, H, world, names=(), durations=None, max_refs=0):
     """每段一个任务。durations：这种生成方式只出固定的几档时长时给出来（秒），没有就按这一段在原片里的长度要。"""
-    D = plan(); want = only() | set(names); out = []
+    D = plan(); check_forbidden_prompts(world=world, plan_data=D); P = project(); profile = P.get("profile")
+    want = only() | set(names); out = []
     by_f = {k["f"]: k for k in D["keys"]}; segs = D["segments"]
     for i, s in enumerate(segs):
         if want and s["id"] not in want: continue
@@ -82,7 +85,7 @@ def tasks(E, W, H, world, names=(), durations=None, max_refs=0):
         out.append({"id": s["id"], "len": s["len"], "secs": secs, "first": fa, "last": fb, "refs": refs,
                     "anchors": sorted(k["f"] for k in D["keys"] if k.get("anchor") and a < k["f"] < b), "start": a,
                     "control": ctrl if ctrl.exists() else None,
-                    "prompt": prompt_for(s, world, flow_of(i, segs)),
+                    "prompt": prompt_for(s, world, flow_of(i, segs), profile=profile),
                     "keep_tail": bool(E.get("control")) or s.get("rest") in ("end", "both") or i == len(segs) - 1,
                     "duration": pick(durations, secs) if durations else round(secs, 2)})
     if not out: sys.exit("没有要跑的段（--only 写的段名对吗）")
@@ -122,10 +125,17 @@ def tail_hold(raw):
     return e
 
 
-def retime(raw, out, n, keep_tail=False):
+def retime(raw, out, n, keep_tail=False, target_size=None):
     """拿回来的片段（随便多长、随便什么帧率）→ 这一段在原片里的长度：n 帧、24fps，第一帧和最后一帧对齐。
     结尾停住不动的那几帧先去掉（keep_tail：原片这里本来就是静止的，或片段是照控制视频逐帧生成的，不去）。→ (变速倍数, 去掉了几帧)"""
-    i = probe(raw); last = max(1, round(i["duration"] * i["fps"]) - 1)
+    i = probe(raw)
+    if target_size:
+        tw, th = target_size
+        src_r, dst_r = i["w"] / i["h"], tw / th
+        if abs(src_r - dst_r) / dst_r > 0.20:
+            sys.exit(f"片段比例错配：{Path(raw).name} 为 {i['w']}x{i['h']}（{src_r:.2f}），与工程目标 {tw}x{th}（{dst_r:.2f}）不符，"
+                     "直接拼片会被拉扁/拉长，请按正确横竖屏重新生成。")
+    last = max(1, round(i["duration"] * i["fps"]) - 1)
     hold = None if keep_tail else tail_hold(raw)
     e = last if hold is None else max(1, min(last, hold))
     k = ((n - 1) / FPS) / (e / i["fps"])

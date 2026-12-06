@@ -6,7 +6,7 @@
 画布可以拖动、滚轮缩放；点节点放大看图 / 播视频、看它用的提示词；每个节点能写意见，「导出意见」复制成 JSON 贴回给 Claude。
 没做出来的节点显示成虚线框，一眼能看出卡在哪一步。每跑完一步重新生成一次这一页。
 """
-import html, json, subprocess, sys
+import html, json, re, subprocess, sys
 from pathlib import Path
 from common import ROOT, FPS, load, plan, project, keyname, flag, engine
 
@@ -34,9 +34,10 @@ def build():
     col = {k["f"]: i for i, k in enumerate(KEYS)}
     x_of = lambda f: 420 + col[f] * (CW + GAP)
     state = {}
-    for name in ("state.json", "od_state.json", "any_state.json"):         # 各种生成方式各记各的
+    for name in ("state.json", "od_state.json", "any_state.json", "colab_h3_state.json"):         # 各种生成方式各记各的
         if (ROOT / "gen" / name).exists():
             d = json.loads((ROOT / "gen" / name).read_text()); state.update(d.get("segs", d))
+    routes = json.loads((ROOT / "gen/pack/routes.json").read_text()) if (ROOT / "gen/pack/routes.json").exists() else {}
     dy = 0 if CTRL else ROW["seg"] - ROW["ctrl"]                            # 没有白模那一排时，下面的往上挪
 
     nodes.append({"id": "source", "kind": "video", "title": "原片", "sub": f"{SEGS[-1]['start'] + SEGS[-1]['len']} 帧 · 24fps", "x": 40, "y": ROW["src"], "w": 320,
@@ -62,7 +63,11 @@ def build():
             nodes.append({"id": f"ctrl_{s['id']}", "kind": "video", "title": f"白模 · 段 {s['id']}", "sub": f"帧 {a}–{b}", "x": x, "y": ROW["ctrl"], "w": w,
                           "src": first(ROOT / f"ctrl/{s['id']}.mp4"), "group": "ctrl"})
         st = state.get(s["id"], {})
-        sub = f"{s['len']} 帧 · {s['len'] / FPS:.1f}s" + (f" · {st['steps']} 步 · 控制 {st.get('strength')}" if st.get("steps") else "") + (f" · {st['speed']} 倍速" if st.get("speed") else "")
+        rt = routes.get(s["id"], {}).get("backend", "")
+        sub = (f"{s['len']} 帧 · {s['len'] / FPS:.1f}s"
+               + (f" · {rt}" if rt and rt != "unassigned" else "")
+               + (f" · {st['steps']} 步 · 控制 {st.get('strength')}" if st.get("steps") else "")
+               + (f" · {st['speed']} 倍速" if st.get("speed") else ""))
         nodes.append({"id": f"seg_{s['id']}", "kind": "video", "title": f"段 {s['id']}", "sub": sub, "x": x, "y": ROW["seg"] - dy, "w": w,
                       "src": first(ROOT / f"gen/{s['id']}.mp4"), "text": (s.get("desc", "") + ("\n\n镜头：" + s["cam"] if s.get("cam") else "") + ("\n\n声音：" + s["sound"] if s.get("sound") else "")),
                       "group": "seg"})
@@ -71,7 +76,13 @@ def build():
             if k["f"] in (a, b) or (k.get("anchor") and a < k["f"] < b): edges.append([f"key_{keyname(k['f'])}", f"seg_{s['id']}", "key"])
         edges.append([f"seg_{s['id']}", "final", "seg"])
     mid = (x_of(KEYS[0]["f"]) + x_of(KEYS[-1]["f"]) + CW) / 2
-    nodes.append({"id": "final", "kind": "video", "title": "成片", "sub": TITLE, "x": mid - 520, "y": ROW["out"] - dy, "w": 480, "src": first(ROOT / f"out/{TITLE}.mp4"), "group": "out"})
+    pat_v = re.compile(rf"^{re.escape(TITLE)}(?:_v(\d+))?$")
+    cuts = sorted([p for p in (ROOT / "out").glob(f"{TITLE}*.mp4") if pat_v.match(p.stem)],
+                  key=lambda p: (int(pat_v.match(p.stem).group(1) or 1), p.stat().st_mtime)) if (ROOT / "out").exists() else []
+    fin_src = rel(cuts[-1]) if cuts else None
+    nodes.append({"id": "final", "kind": "video", "title": "成片", "sub": cuts[-1].name if cuts else TITLE,
+                  "x": mid - 520, "y": ROW["out"] - dy, "w": 480, "src": fin_src,
+                  "versions": [rel(p) for p in cuts], "group": "out"})
     cmp = sorted((ROOT / "out").glob(f"{TITLE}_对照*.mp4"), key=lambda p: p.stat().st_mtime)      # 三联、左右、带标记的：有哪个放哪个，取最新的
     nodes.append({"id": "compare", "kind": "video", "title": "对照（原片 · 成片）", "sub": cmp[-1].stem.split("_对照")[-1].strip("_") if cmp else "", "x": mid + 40, "y": ROW["out"] - dy, "w": 720,
                   "src": rel(cmp[-1]) if cmp else None, "group": "out"})
