@@ -144,11 +144,11 @@ def retime(raw, out, n, keep_tail=False, target_size=None, align="retime", trim_
         if abs(src_r - dst_r) / dst_r > 0.20:
             sys.exit(f"片段比例错配：{Path(raw).name} 为 {i['w']}x{i['h']}（{src_r:.2f}），与工程目标 {tw}x{th}（{dst_r:.2f}）不符，"
                      "直接拼片会被拉扁/拉长，请按正确横竖屏重新生成。")
-    raw_24_frames = round(i["duration"] * FPS)
+    raw_24_frames = int(i["duration"] * FPS)
     if align == "trim" and raw_24_frames >= n:
         excess = raw_24_frames - n
         start_f = 0 if trim_anchor == "start" else (excess // 2 if trim_anchor == "center" else excess)
-        vf = f"fps={FPS},trim=start_frame={start_f}:end_frame={start_f + n},setpts=PTS-STARTPTS"
+        vf = f"fps={FPS},trim=start_frame={start_f}:end_frame={start_f + n},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.2"
         args = ["-i", raw, "-vf", vf, "-frames:v", str(n)]
         if i["audio"]:
             args += ["-af", f"atrim=start={start_f / FPS:.4f}:end={(start_f + n) / FPS:.4f},asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "192k"]
