@@ -2,7 +2,7 @@
 每段要什么（首帧、尾帧、提示词、生成几秒）→ 拿回来的片段变速对齐到这一段在原片里的长度。和具体平台无关。"""
 import hashlib, subprocess, sys
 from pathlib import Path
-from common import ROOT, FPS, plan, project, keyname, flag, only, ffmpeg, probe, check_forbidden_prompts
+from common import ROOT, FPS, plan, project, keyname, flag, only, ffmpeg, probe, check_forbidden_prompts, product_lock_text
 
 CAM_DEFAULT = "The camera move is smooth and continuous."
 CLEAN_AIR = "The air is perfectly clean and crystal clear with absolutely nothing floating."
@@ -51,8 +51,11 @@ def flow_of(i, segs):
 
 def prompt_for(s, world, flow="", profile=None):
     clean = f" {CLEAN_AIR}" if (profile == "curtain-tiktok" or world.get("clean_air")) else ""
-    return (f"{style_of(s, world)}. One continuous unbroken shot with no cuts. The video begins exactly on the first-frame image and ends exactly on the last-frame image. "
-            f"{s.get('cam', CAM_DEFAULT)} {s.get('desc', '')} {flow}{clean} "
+    pl = "" if s.get("no_product") else product_lock_text(world, compact=True)
+    pl_txt = f" {pl}" if pl else ""
+    style = style_of(s, world).rstrip(". ")
+    return (f"{style}. One continuous unbroken shot with no cuts. The video begins exactly on the first-frame image and ends exactly on the last-frame image. "
+            f"{s.get('cam', CAM_DEFAULT)} {s.get('desc', '')}{pl_txt} {flow}{clean} "
             "People, costumes, props and buildings keep the look they have in the first and last frames. Nobody speaks. "
             "No subtitles, captions, logos, watermarks or on-screen text of any kind appear. "
             f"Sound: {s.get('sound', world.get('sound', 'natural ambience that fits the scene'))} No music.").replace("  ", " ")
@@ -82,11 +85,14 @@ def tasks(E, W, H, world, names=(), durations=None, max_refs=0):
                 if p.exists(): refs.append(p)
             refs = refs[:max_refs]
         ctrl = ROOT / f"ctrl/{s['id']}.mp4"
+        align = s.get("align", "retime")
+        next_is_cut = (i < len(segs) - 1 and bool(segs[i + 1].get("cut")))
         out.append({"id": s["id"], "len": s["len"], "secs": secs, "first": fa, "last": fb, "refs": refs,
                     "anchors": sorted(k["f"] for k in D["keys"] if k.get("anchor") and a < k["f"] < b), "start": a,
                     "control": ctrl if ctrl.exists() else None,
+                    "align": align, "trim_anchor": s.get("trim_anchor", "start"),
                     "prompt": prompt_for(s, world, flow_of(i, segs), profile=profile),
-                    "keep_tail": bool(E.get("control")) or s.get("rest") in ("end", "both") or i == len(segs) - 1,
+                    "keep_tail": bool(E.get("control")) or align == "trim" or next_is_cut or s.get("rest") in ("end", "both") or i == len(segs) - 1,
                     "duration": pick(durations, secs) if durations else round(secs, 2)})
     if not out: sys.exit("没有要跑的段（--only 写的段名对吗）")
     return out
@@ -98,7 +104,8 @@ def notes(t, E):
     if t["anchors"] and not E.get("anchors") and E["type"] != "manual":
         out.append(f"段内锚点 {['f%d' % f for f in t['anchors']]} 用不上：这种生成方式只吃首帧和尾帧。要钉住它，就在那一帧把这一段拆成两段")
     sp = t["duration"] / t["secs"]
-    if sp > FAST: out.append(f"要生成 {t['duration']} 秒、再压成 {t['secs']:.2f} 秒（{sp:.1f} 倍速），动作会显得急：和相邻的段合并，或把 desc 写少一点")
+    if sp > FAST and t.get("align") != "trim":
+        out.append(f"要生成 {t['duration']} 秒、再压成 {t['secs']:.2f} 秒（{sp:.1f} 倍速），动作会显得急：可改写 \"align\": \"trim\"（1×正常物理速度裁切），或与相邻段合并")
     if sp < SLOW: out.append(f"这一段在原片里有 {t['secs']:.2f} 秒，最长只能生成 {t['duration']} 秒，拉长后会变慢动作：把这一段拆开")
     return out
 
@@ -125,9 +132,11 @@ def tail_hold(raw):
     return e
 
 
-def retime(raw, out, n, keep_tail=False, target_size=None):
-    """拿回来的片段（随便多长、随便什么帧率）→ 这一段在原片里的长度：n 帧、24fps，第一帧和最后一帧对齐。
-    结尾停住不动的那几帧先去掉（keep_tail：原片这里本来就是静止的，或片段是照控制视频逐帧生成的，不去）。→ (变速倍数, 去掉了几帧)"""
+def retime(raw, out, n, keep_tail=False, target_size=None, align="retime", trim_anchor="start"):
+    """拿回来的片段（随便多长、随便什么帧率）→ 这一段在原片里的长度：n 帧、24fps。
+    - align="retime"（默认）：第一帧和最后一帧对齐，整段线性变速；结尾停住不动的那几帧先去掉（keep_tail 时不去）。
+    - align="trim"：适合 <2s 的短镜头（如 1.29s 原片由 3s 模型生成），不强行 2× 快进，以 1.0× 正常物理速度转 24fps 后按 trim_anchor（start/center/end）截取 n 帧。
+    → (变速倍数, 去掉/裁掉的帧数)"""
     i = probe(raw)
     if target_size:
         tw, th = target_size
@@ -135,6 +144,17 @@ def retime(raw, out, n, keep_tail=False, target_size=None):
         if abs(src_r - dst_r) / dst_r > 0.20:
             sys.exit(f"片段比例错配：{Path(raw).name} 为 {i['w']}x{i['h']}（{src_r:.2f}），与工程目标 {tw}x{th}（{dst_r:.2f}）不符，"
                      "直接拼片会被拉扁/拉长，请按正确横竖屏重新生成。")
+    raw_24_frames = round(i["duration"] * FPS)
+    if align == "trim" and raw_24_frames >= n:
+        excess = raw_24_frames - n
+        start_f = 0 if trim_anchor == "start" else (excess // 2 if trim_anchor == "center" else excess)
+        vf = f"fps={FPS},trim=start_frame={start_f}:end_frame={start_f + n},setpts=PTS-STARTPTS"
+        args = ["-i", raw, "-vf", vf, "-frames:v", str(n)]
+        if i["audio"]:
+            args += ["-af", f"atrim=start={start_f / FPS:.4f}:end={(start_f + n) / FPS:.4f},asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "192k"]
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        ffmpeg(*args, "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", out)
+        return 1.0, excess
     last = max(1, round(i["duration"] * i["fps"]) - 1)
     hold = None if keep_tail else tail_hold(raw)
     e = last if hold is None else max(1, min(last, hold))

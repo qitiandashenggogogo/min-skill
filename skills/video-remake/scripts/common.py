@@ -66,6 +66,12 @@ def check_forbidden_prompts(world=None, plan_data=None, extra=None, allow=False)
             scan(f"world.styles.{sk}", sv)
         hero = world.get("hero") or {}
         scan("world.hero.now", hero.get("now"))
+        pl = world.get("product_lock") or {}
+        for pk in ("name", "structure", "pattern", "backing", "hardware", "notes"):
+            scan(f"world.product_lock.{pk}", pl.get(pk))
+        sl = world.get("scene_lock") or {}
+        for sk in ("lighting", "decor", "notes"):
+            scan(f"world.scene_lock.{sk}", sl.get(sk))
         for cid, c in (world.get("cast") or {}).items():
             scan(f"world.cast.{cid}.desc", c.get("desc"))
             scan(f"world.cast.{cid}.style", c.get("style"))
@@ -84,6 +90,42 @@ def check_forbidden_prompts(world=None, plan_data=None, extra=None, allow=False)
             lines.append(f"  - {where}: {', '.join(h)}")
         lines.append("请删掉上述词汇（或改写为洁净空气描述）；若创意上确需雾/烟效果，在 project.json 写 \"allow_atmosphere_words\": true 或传 --allow-atmosphere-words。")
         sys.exit("\n".join(lines))
+
+
+def product_lock_text(world, compact=False):
+    """把 world.json 的 product_lock 渲染成强制跨镜头一致的商品形态硬约束文本。"""
+    pl = (world or {}).get("product_lock") or {}
+    if not pl:
+        return ""
+    parts = []
+    if pl.get("name"): parts.append(f"Product: {pl['name']}")
+    if pl.get("structure"): parts.append(f"Header & structure: {pl['structure']}")
+    if pl.get("pattern"): parts.append(f"Pattern & material: {pl['pattern']}")
+    if not compact and pl.get("backing"): parts.append(f"Backing: {pl['backing']}")
+    if pl.get("hardware"): parts.append(f"Hardware: {pl['hardware']}")
+    if pl.get("notes"): parts.append(str(pl["notes"]))
+    body = "; ".join(parts)
+    forbid = pl.get("forbid")
+    if compact:
+        out = f"Maintain exact product consistency ({body})." if body else ""
+        if forbid: out = (out + f" Strictly avoid {forbid}.").strip()
+        return out
+    out = f"PRODUCT CONSISTENCY LOCK (MUST MATCH IDENTICALLY ACROSS ALL SHOTS): {body}." if body else ""
+    if forbid:
+        out = (out + f" STRICTLY FORBIDDEN product errors (replace completely even if present in original frame): {forbid}.").strip()
+    return out
+
+
+def scene_lock_text(world):
+    """把 world.json 的 scene_lock 渲染成跨镜头一致的场景软装与光影约束文本。"""
+    sl = (world or {}).get("scene_lock") or {}
+    if not sl:
+        return ""
+    parts = []
+    if sl.get("lighting"): parts.append(f"Lighting & wall tone: {sl['lighting']}")
+    if sl.get("decor"): parts.append(f"Consistent room decor: {sl['decor']}")
+    if sl.get("notes"): parts.append(str(sl["notes"]))
+    return f"SCENE & DECOR CONSISTENCY LOCK: {'; '.join(parts)}." if parts else ""
 
 
 def check_disk_space(path=None, min_gb=None):

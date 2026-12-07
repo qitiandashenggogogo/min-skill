@@ -399,3 +399,126 @@ sys.exit(0)
     assert frames(proj / "gen/A.mp4") == 73 and frames(proj / "gen/B.mp4") == 49
     batch_after = json.loads((proj / "gen/colab_h3_batch.json").read_text())
     assert len(batch_after["jobs"]) == 1 and batch_after["jobs"][0]["stem"].startswith("B_")
+
+
+def test_product_scene_lock_chain_ref_and_audit_sheet(proj):
+    use(proj, "manual")
+    from PIL import Image
+    (proj / "refs").mkdir(exist_ok=True)
+    Image.new("RGB", (200, 200), (20, 40, 80)).save(proj / "refs/prod.jpg")
+    W = json.loads((proj / "world.json").read_text())
+    W["product_lock"] = {
+        "name": "Navy Cairn plaid velvet curtain",
+        "structure": "Back Tab 6 pleats",
+        "hardware": "Brushed brass spherical finial",
+        "forbid": "bunched rod-pocket gathering",
+        "refs": ["refs/prod.jpg"],
+    }
+    W["scene_lock"] = {
+        "lighting": "Bright clean 5200K daylight",
+        "decor": "Framed linen artwork on right wall",
+    }
+    (proj / "world.json").write_text(json.dumps(W))
+    D = json.loads((proj / "plan.json").read_text())
+    D["keys"][1]["chain_ref"] = [0]
+    D["keys"][2]["no_scene_decor"] = True
+    (proj / "plan.json").write_text(json.dumps(D))
+    for p in (proj / "keys/new").glob("*.png"): p.unlink()
+    run(proj, "art.py", "export")
+    tasks = json.loads((proj / "qc/art_tasks.json").read_text())["tasks"]
+    kt = {t["id"]: t for t in tasks if t["kind"] == "key"}
+    k1_id = f"f{D['keys'][1]['f']:04d}"
+    k2_id = f"f{D['keys'][2]['f']:04d}"
+    assert "PRODUCT CONSISTENCY LOCK" in kt["f0000"]["prompt"] and "bunched rod-pocket gathering" in kt["f0000"]["prompt"]
+    assert "SCENE & DECOR CONSISTENCY LOCK" in kt["f0000"]["prompt"]
+    assert "SCENE & DECOR CONSISTENCY LOCK" not in kt[k2_id]["prompt"]
+    assert any(r.endswith("refs/prod.jpg") for r in kt["f0000"]["reference_images"])
+    assert any(r.endswith("f0000.png") for r in kt[k1_id]["reference_images"])
+    # 禁词扫描必须覆盖 product_lock / scene_lock
+    W["scene_lock"]["lighting"] = "golden sunbeam haze"
+    (proj / "world.json").write_text(json.dumps(W))
+    bad = run(proj, "art.py", "export", ok=False)
+    assert bad.returncode != 0 and "sunbeam" in bad.stderr
+    W["scene_lock"]["lighting"] = "Bright clean 5200K daylight"
+    (proj / "world.json").write_text(json.dumps(W))
+    # 回收入图后自动生成商品巡检板 qc/product_audit.jpg，且 segs 提示词带紧凑商品锁且无双句号
+    (proj / "keys/raw").mkdir(parents=True, exist_ok=True)
+    for t in kt.values():
+        Image.new("RGB", (640, 384), (30, 50, 90)).save(t["raw_out"])
+    out_ing = run(proj, "art.py", "ingest").stdout
+    assert "qc/product_audit.jpg" in out_ing and (proj / "qc/product_audit.jpg").exists()
+    pout = run(proj, "gen.py", "print").stdout
+    assert "Maintain exact product consistency" in pout and ".." not in pout
+
+
+def test_local_clay_and_has_person_leak_guard(proj, tmp_path):
+    use(proj, "manual")
+    W = json.loads((proj / "world.json").read_text()); W["people"] = "clay"
+    (proj / "world.json").write_text(json.dumps(W))
+    D = json.loads((proj / "plan.json").read_text()); D["keys"][0]["has_person"] = True
+    (proj / "plan.json").write_text(json.dumps(D))
+    for p in (proj / "keys/new").glob("*.png"): p.unlink()
+    # 1. 无灰模时 export 必须硬拦截，绝不静默外传原片真人
+    r_blk = run(proj, "art.py", "export", ok=False)
+    assert r_blk.returncode != 0 and "防止原片真人外传" in r_blk.stderr
+    # 2. 桩 depth_engine：先模拟漏检（全黑输出），control.py local-clay 必须报错拦截
+    fake_eng = tmp_path / "fake_depth_engine.py"
+    mode_file = tmp_path / "mode.txt"
+    fake_eng.write_text(f"""#!/usr/bin/env python3
+import subprocess, sys
+from pathlib import Path
+out = sys.argv[2]
+is_p = '--person-only' in sys.argv
+mode = Path({str(mode_file)!r}).read_text().strip()
+color = 'black' if (is_p and mode == 'miss') else ('white' if is_p else 'gray')
+subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', f'color=c={{color}}:s=320x192:r=24:d=0.1',
+                '-c:v', 'libx264', '-pix_fmt', 'yuv420p', out], check=True)
+""", encoding="utf-8")
+    fake_eng.chmod(0o755)
+    mode_file.write_text("miss")
+    r_miss = run(proj, "control.py", "local-clay", "--engine", str(fake_eng), ok=False)
+    assert r_miss.returncode != 0 and "漏检阻断" in r_miss.stderr
+    # 3. 模拟正常检出：生成 keys/clay/f0000.png + qc/local_clay_audit.jpg，随后 art.py export 放行且指向灰模
+    mode_file.write_text("hit")
+    r_ok = run(proj, "control.py", "local-clay", "--engine", str(fake_eng)).stdout
+    assert "keys/clay/f0000.png" in r_ok and (proj / "qc/local_clay_audit.jpg").exists()
+    run(proj, "art.py", "export")
+    tasks = json.loads((proj / "qc/art_tasks.json").read_text())["tasks"]
+    t0 = next(t for t in tasks if t["id"] == "f0000")
+    assert t0["clay"] is True and t0["source_image"].endswith("keys/clay/f0000.png")
+
+
+def test_short_trim_align_and_cut_check_and_916_compare(proj):
+    use(proj, "manual")
+    P = json.loads((proj / "project.json").read_text())
+    P["durations"] = [3, 4, 6]
+    P["size"] = [192, 320]
+    P["out_size"] = [216, 384]  # 轻微比例舍入差：192/320=0.6 vs 216/384=0.5625，测试 compare hstack 不炸
+    (proj / "project.json").write_text(json.dumps(P))
+    # 重建竖屏 ref.mp4
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=192x320:rate=24:duration=4",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(proj / "ref/ref.mp4")], check=True)
+    D = {
+        "segments": [
+            {"id": "A", "start": 0, "len": 24, "align": "trim", "trim_anchor": "center", "desc": "short trim"},
+            {"id": "B", "start": 24, "len": 48, "cut": True, "desc": "second cut"},
+        ],
+        "keys": [{"f": 0, "edit": "e0"}, {"f": 23, "edit": "e23"}, {"f": 24, "edit": "e24"}, {"f": 71, "edit": "e71"}],
+    }
+    (proj / "plan.json").write_text(json.dumps(D))
+    from PIL import Image
+    for f in (0, 23, 24, 71):
+        Image.new("RGB", (192, 320), (40, 80, 120)).save(proj / f"keys/new/f{f:04d}.png")
+    run(proj, "gen.py", "run")
+    manifest = json.loads((proj / "gen/pack/manifest.json").read_text())
+    assert manifest["segments"][0]["duration"] == 3 and manifest["segments"][0]["align"] == "trim"
+    # 放回 3s 竖屏片：A 应走 1.00× 原速裁切（精确 24 帧、裁掉多余 48 帧）
+    for seg in manifest["segments"]:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=216x384:rate=24:duration=3",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", seg["recommended_output"]], check=True)
+    out = run(proj, "gen.py", "run").stdout
+    assert "1.00× 原速裁切 center" in out and frames(proj / "gen/A.mp4") == 24 and frames(proj / "gen/B.mp4") == 48
+    run(proj, "finish.py", "cut")
+    assert "qc/cut_check.jpg" in run(proj, "finish.py", "cut-check").stdout and (proj / "qc/cut_check.jpg").exists()
+    out_cmp = run(proj, "finish.py", "compare", "--labels", "原片,新版").stdout
+    assert "对照_左右_标注.mp4" in out_cmp

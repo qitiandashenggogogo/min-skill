@@ -5,6 +5,7 @@
                                                                 各段接起来（共用首帧只留一次）+ 配音轨 → out/<title>.mp4（已有则自动递增 _v2/_v3，绝不覆盖）
   python3 finish.py compare [--depth|--no-depth] [--labels "A,B"]  对照版（取最新一版成片）
   python3 finish.py seams                                       每个接缝前后两帧并排 → qc/seams.jpg（看接缝跳不跳）
+  python3 finish.py cut-check                                   全片各镜头（含硬切段）首/中/尾帧商品与软装一致性巡检板 → qc/cut_check.jpg
   python3 finish.py strip [--step 12]                           成片每 N 帧一格，和原片上下对照 → qc/result_*.jpg
 
 --audio：
@@ -136,6 +137,22 @@ def do_seams():
     print("qc/seams.jpg")
 
 
+def do_cut_check():
+    """跨镜头（含所有 cut:true 硬切镜）商品形态、挂法、五金杆头、色温与软装一致性巡检板 → qc/cut_check.jpg。"""
+    t = ROOT / "qc/tmp"; t.mkdir(parents=True, exist_ok=True); rows = []
+    for s in SEGS:
+        f = seg_file(s)
+        if not f: continue
+        mid = max(0, s["len"] // 2); end = max(0, s["len"] - 1)
+        row = []
+        for tag, idx in (("首", 0), ("中", mid), ("尾", end)):
+            o = t / f"cutchk_{s['id']}_{tag}.png"; frame(f, idx, o)
+            row.append((o, f"段 {s['id']} {tag} (f{s['start'] + idx})"))
+        rows.append(row)
+    sheet(rows, ROOT / "qc/cut_check.jpg", 360, "跨镜头商品一致性巡检（含硬切段）：核查挂法、褶数、花型比例、五金杆头与软装连续性")
+    print("qc/cut_check.jpg")
+
+
 def do_strip():
     fin = latest_final()
     if not fin.exists(): sys.exit("先跑 finish.py cut")
@@ -154,4 +171,4 @@ def do_strip():
 
 
 if __name__ == "__main__":
-    {"cut": do_cut, "compare": do_compare, "seams": do_seams, "strip": do_strip}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()
+    {"cut": do_cut, "compare": do_compare, "seams": do_seams, "cut-check": do_cut_check, "strip": do_strip}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()

@@ -15,7 +15,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from common import (ROOT, load, plan, project, size, keyname, make_image, image_why, model_canvas,
                     pad_to_canvas, crop_from_canvas, sheet, opt, flag, only, ffmpeg,
-                    aspect_ratio_label, check_forbidden_prompts)
+                    aspect_ratio_label, check_forbidden_prompts, product_lock_text, scene_lock_text)
 
 P = project(); W, H = size(P); WORLD = load("world.json")
 CAST = WORLD.get("cast", {})
@@ -54,10 +54,41 @@ def do_cast(cid):
     return cid, "✓" if ok else "✗ " + image_why(ROOT / f"qc/log/cast_{cid}.log")
 
 
+def key_refs(k):
+    """收集这一帧应挂给生图模型的全部参考图路径（定妆 + 商品真图 + 场景图 + 前序定稿 chain_ref），自动去重。"""
+    refs = []
+    def add(p):
+        p = Path(p)
+        if not p.is_absolute(): p = ROOT / p
+        s = str(p)
+        if s not in refs: refs.append(s)
+    for r in k.get("cast", []):
+        if r in CAST: add(ROOT / f"cast/{r}.png")
+    pl = WORLD.get("product_lock") or {}
+    if pl and not k.get("no_product"):
+        for r in (k.get("product_refs") if "product_refs" in k else pl.get("refs", [])):
+            add(r)
+    sl = WORLD.get("scene_lock") or {}
+    if sl and not k.get("no_scene_decor"):
+        for r in (k.get("scene_refs") if "scene_refs" in k else sl.get("refs", [])):
+            add(r)
+    for cf_num in k.get("chain_ref", []):
+        cn = keyname(cf_num)
+        raw_p, new_p = ROOT / f"keys/raw/{cn}.png", ROOT / f"keys/new/{cn}.png"
+        add(raw_p if raw_p.exists() else new_p)
+    return refs
+
+
 def key_prompt(k, clay=False, padded=True):
     refs = [r for r in k.get("cast", []) if r in CAST]
     ref_txt = " ".join(f"Attached image {i + 2} is the design sheet of {CAST[r].get('name', r)}: wherever {CAST[r].get('name', r)} appears, "
                        f"match that design exactly (face, hair, costume, colours, materials)." for i, r in enumerate(refs))
+    prod_txt = "" if k.get("no_product") else product_lock_text(WORLD)
+    scene_txt = "" if k.get("no_scene_decor") else scene_lock_text(WORLD)
+    chain_txt = (" Match exact colour temperature, wall tone, lighting, plaid scale, hardware and room decor from the attached prior approved keyframe reference(s)."
+                 if k.get("chain_ref") else "")
+    locks_txt = " ".join(x for x in (prod_txt, scene_txt) if x)
+    if locks_txt: locks_txt += " "
     if k.get("recompose"):
         # 这一帧的动作在新世界里和原片不是一回事（甩飞镖 → 拉弓）：不锁构图，只借原帧的视线方向和光线，前景重新摆。
         # 白模贴不住这种帧，所以只适合放在段的首帧，或者不用控制视频的时候。
@@ -66,8 +97,8 @@ def key_prompt(k, clay=False, padded=True):
             "is looking, the horizon, the lens and the light. The foreground action is staged afresh as described below; do not copy the original foreground. "
             f"World: {WORLD['setting']} Visual style: {style_for(k)}. "
             + ("The pale grey clay statues in the first image only mark where the original people stood: ignore their poses, and no statue, clay or grey figure may remain. " if clay else "") +
-            f"Staging of this frame: {k['edit']} "
-            f"{ref_txt} "
+            f"{locks_txt}Staging of this frame: {k['edit']} "
+            f"{ref_txt}{chain_txt} "
             "Nothing from the original era may appear: " + WORLD.get("purge", "no modern objects") + ". "
             + ("Keep everything important away from the far left and right edges: they will be cropped off. " if padded else "") +
             f"{NO_TEXT}"
@@ -82,30 +113,45 @@ def key_prompt(k, clay=False, padded=True):
         f"Visual style: {style_for(k)}. "
         "KEEP EXACTLY as in the first image: the camera position, lens, perspective lines and horizon; the position, size, pose, silhouette and "
         "facing direction of every person and every object; the depth layout (what is near, what is far); the direction of light; and any motion blur or speed streaks. "
-        "Nothing moves, nothing is added in empty areas, nothing is removed — each thing stays where it is and turns into its counterpart in the new world. "
+        "Nothing moves, nothing is added in empty areas (unless explicitly requested by Scene & Decor Lock), nothing is removed — each thing stays where it is and turns into its counterpart in the new world. "
         f"{hero_txt}"
+        f"{locks_txt}"
         f"{CLAY_TXT if clay else ''}"
         f"What changes in this frame: {k['edit']} "
-        f"{ref_txt} "
+        f"{ref_txt}{chain_txt} "
         "Everything from the original era must be gone: " + WORLD.get("purge", "no modern objects") + ". "
         f"{pad_txt}"
         f"{NO_TEXT}"
     ).replace("  ", " ")
 
 
-def clay_frame(f):
-    """原帧里的人 → 灰模（灰色雕像：只剩姿势和朝向，没有颜色，脸模糊到认不出）。出图模型看不到原来的人长什么样，只能照姿势重新画。
-    要 ctrl/people.mp4（control.py people）和 ctrl/depth.mp4（control.py depth）。没有就返回 None，按原帧重绘。"""
+def clay_frame(f, require=False):
+    """原帧里的人 → 灰模（灰色雕像：只剩姿势和朝向，没有颜色，脸模糊到认不出）。
+    优先使用已由本机 control.py local-clay 预生成的 keys/clay/fNNNN.png；否则使用 ctrl/people.mp4 + ctrl/depth.mp4 实时合成。
+    当 require=True（标了 has_person 且 world.people=clay）却缺失灰模时硬拦截报错，绝不静默外传原片真人。"""
+    n = keyname(f)
+    pre = ROOT / f"keys/clay/{n}.png"
+    if WORLD.get("people", "clay") == "clay" and pre.exists():
+        return pre
     pm, dm = ROOT / "ctrl/people.mp4", ROOT / "ctrl/depth.mp4"
-    if WORLD.get("people", "clay") != "clay" or not pm.exists() or not dm.exists(): return None
+    if WORLD.get("people", "clay") != "clay":
+        return None
+    if not pm.exists() or not dm.exists():
+        if require:
+            sys.exit(f"关键帧 {n} 标了 has_person=true 且 world.people='clay'，但缺少灰模 {pre.relative_to(ROOT)}（也无 ctrl/people.mp4 + ctrl/depth.mp4）。"
+                     f"为防止原片真人外传，已拦截：请先跑 control.py local-clay --only {f}（或 control.py people）。")
+        return None
     import numpy as np
     from PIL import Image, ImageFilter
-    n = keyname(f); t = ROOT / "keys/clay"; t.mkdir(parents=True, exist_ok=True)
+    t = ROOT / "keys/clay"; t.mkdir(parents=True, exist_ok=True)
     mp, dp = t / f"{n}_mask.png", t / f"{n}_depth.png"
     ffmpeg("-i", pm, "-vf", f"select=eq(n\\,{f})", "-frames:v", "1", mp); ffmpeg("-i", dm, "-vf", f"select=eq(n\\,{f})", "-frames:v", "1", dp)
     src = Image.open(ROOT / f"keys/src/{n}.png").convert("RGB").resize((W, H))
     mask = Image.open(mp).convert("L").resize((W, H)); m = np.asarray(mask, np.float32) / 255
-    if m.mean() < 0.002: return None                      # 这一帧里没有人
+    if m.mean() < 0.002:
+        if require:
+            sys.exit(f"关键帧 {n} 标了 has_person=true，但人物遮罩为空（{m.mean()*100:.2f}%）：疑似漏检，请先用 control.py local-clay --quality hd --only {f} 重生成灰模。")
+        return None                      # 这一帧里没有人
     d = np.asarray(Image.open(dp).convert("L").resize((W, H)).filter(ImageFilter.GaussianBlur(2)), np.float32) / 255
     inside = m > 0.5
     # 灰色雕像：留下原片人物的明暗（看得出姿势、手、朝向），去掉颜色，再按人物大小模糊 —— 脸只剩一团影子，认不出是谁
@@ -148,11 +194,11 @@ def do_key(k):
     if out.exists() and not flag("--redo"): return n, "已有"
     src = ROOT / f"keys/src/{n}.png"
     if not src.exists(): return n, "✗ 没有原帧（先跑 prep.py keys）"
-    clay = None if k.get("keep_people") else clay_frame(k["f"])
+    clay = None if k.get("keep_people") else clay_frame(k["f"], require=bool(k.get("has_person")) and not k.get("recompose"))
     pad = ROOT / f"keys/pad/{n}.png"; pad_to_canvas(clay or src, pad, W, H)
-    refs = [ROOT / f"cast/{r}.png" for r in k.get("cast", []) if r in CAST]
+    refs = [Path(r) for r in key_refs(k)]
     miss = [str(r.name) for r in refs if not r.exists()]
-    if miss: return n, f"✗ 缺定妆图 {miss}（先跑 art.py cast）"
+    if miss: return n, f"✗ 缺参考图 {miss}（先跑 art.py cast 或检查 product_lock/chain_ref）"
     raw = ROOT / f"keys/raw/{n}.png"
     ok = make_image([pad, *refs], key_prompt(k, bool(clay)), raw, ROOT / f"qc/log/key_{n}.log", model_canvas(W, H))
     if not ok: return n, "✗ " + image_why(ROOT / f"qc/log/key_{n}.log")
@@ -188,6 +234,14 @@ def make_sheets():
             rows.append([(ROOT / f"keys/new/{keyname(k['f'])}.png", "重绘") for k in part])
         sheet(rows, ROOT / "qc/people.jpg", 384, "人物灰模检验：出图模型只看到姿势，看不到原片的脸和衣服。逐张比一比重绘的姿势和原帧是否一致")
         print("人物灰模检验图：qc/people.jpg")
+    pl = WORLD.get("product_lock") or {}
+    if pl:
+        pks = [k for k in ks if not k.get("no_product") and (ROOT / f"keys/new/{keyname(k['f'])}.png").exists()]
+        if pks:
+            prows = [[(ROOT / f"keys/new/{keyname(k['f'])}.png", f"f{k['f']} {k.get('label', '')}".strip()) for k in pks[i:i + 5]] for i in range(0, len(pks), 5)]
+            pl_head = f"全片商品一致性巡检：{pl.get('name', '商品')} | 禁现：{pl.get('forbid', '旧结构')}"
+            sheet(prows, ROOT / "qc/product_audit.jpg", 384, pl_head)
+            print("商品一致性巡检板：qc/product_audit.jpg")
     print("检验图：qc/cast.jpg  qc/keys.jpg")
 
 
@@ -212,19 +266,20 @@ def do_export(O):
         if out.exists() and not redo: continue
         src = ROOT / f"keys/src/{n}.png"
         if not src.exists(): sys.exit(f"缺少原帧 {src.relative_to(ROOT)}（先跑 prep.py keys）")
-        clay = None if k.get("keep_people") else clay_frame(k["f"])
+        clay = None if k.get("keep_people") else clay_frame(k["f"], require=bool(k.get("has_person")) and not k.get("recompose"))
         base = clay or src
         if use_pad:
             inp = ROOT / f"keys/pad/{n}.png"; pad_to_canvas(base, inp, W, H)
             cw, ch = model_canvas(W, H); ar = aspect_ratio_label(cw, ch)
         else:
             inp = base; cw, ch = W, H; ar = ratio
-        refs = [str(ROOT / f"cast/{r}.png") for r in k.get("cast", []) if r in CAST]
+        refs = key_refs(k)
         prompt = key_prompt(k, bool(clay), padded=use_pad)
         tasks.append({"kind": "key", "id": n, "f": k["f"], "label": k.get("label", ""), "aspect_ratio": ar,
-                      "width": cw, "height": ch, "padded": use_pad, "source_image": str(inp), "reference_images": refs,
+                      "width": cw, "height": ch, "padded": use_pad, "clay": bool(clay), "source_image": str(inp), "reference_images": refs,
+                      "chain_ref": k.get("chain_ref", []),
                       "prompt": prompt, "raw_out": str(ROOT / f"keys/raw/{n}.png"), "final_out": str(out),
-                      "sig": hashlib.sha1((prompt + str(inp)).encode()).hexdigest()[:12]})
+                      "sig": hashlib.sha1((prompt + str(inp) + "|".join(refs)).encode()).hexdigest()[:12]})
     out_json = ROOT / "qc/art_tasks.json"; out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps({"project_size": [W, H], "aspect_ratio": ratio, "padded": use_pad, "tasks": tasks}, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"已导出 {len(tasks)} 条出图任务 → {out_json.relative_to(ROOT)}（比例 {ratio}，垫边 {'开' if use_pad else '关'}）")

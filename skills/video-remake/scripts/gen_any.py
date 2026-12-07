@@ -38,7 +38,8 @@ def save_state(st): STATE.parent.mkdir(exist_ok=True); STATE.write_text(json.dum
 
 def tasks(names=()):
     exact = E["type"] == "command" and E.get("control")
-    return segs.tasks(E, W, H, WORLD, names, durations=None if exact else E.get("durations"), max_refs=int(E.get("max_refs", 4)))
+    durs = None if exact else (P.get("durations") or E.get("durations"))
+    return segs.tasks(E, W, H, WORLD, names, durations=durs, max_refs=int(E.get("max_refs", 4)))
 
 
 def retire(sid):
@@ -52,9 +53,12 @@ def finish(t, st):
     raw, out = ROOT / f"gen/{t['id']}_raw.mp4", ROOT / f"gen/{t['id']}.mp4"
     if out.exists() and out.stat().st_mtime >= raw.stat().st_mtime and not flag("--retime"):
         print(f"  = {t['id']} 已有", flush=True); return
-    sp, cut = segs.retime(raw, out, t["len"], t["keep_tail"], target_size=(W, H))
-    st.setdefault(t["id"], {})["speed"] = round(sp, 2); save_state(st)
-    print(f"  ✓ {t['id']} → gen/{t['id']}.mp4" + (f"（{sp:.2f} 倍速" + (f"，去掉结尾停住的 {cut} 帧" if cut else "") + "）" if abs(sp - 1) > 0.02 or cut else ""), flush=True)
+    sp, cut = segs.retime(raw, out, t["len"], t["keep_tail"], target_size=(W, H), align=t.get("align", "retime"), trim_anchor=t.get("trim_anchor", "start"))
+    st.setdefault(t["id"], {})["speed"] = round(sp, 2); st[t["id"]]["align"] = t.get("align", "retime"); save_state(st)
+    if t.get("align") == "trim":
+        print(f"  ✓ {t['id']} → gen/{t['id']}.mp4（1.00× 原速裁切 {t.get('trim_anchor','start')}，裁掉多余 {cut} 帧）", flush=True)
+    else:
+        print(f"  ✓ {t['id']} → gen/{t['id']}.mp4" + (f"（{sp:.2f} 倍速" + (f"，去掉结尾停住的 {cut} 帧" if cut else "") + "）" if abs(sp - 1) > 0.02 or cut else ""), flush=True)
 
 
 # ---------------- manual ----------------
@@ -84,6 +88,7 @@ def write_pack(t, sig=""):
         lines.append(f"可选：ref_{p.name} 是定妆图，平台支持参考图时带上。")
     (d / "说明.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"id": t["id"], "sig": sig, "secs": round(t["secs"], 3), "len": t["len"], "duration": t["duration"],
+            "align": t.get("align", "retime"), "trim_anchor": t.get("trim_anchor", "start"),
             "aspect_ratio": ar, "width": W, "height": H, "pack_dir": str(d),
             "first": str(first_dst), "last": str(last_dst), "refs": ref_paths, "anchors": anchor_paths,
             "control": str(d / "control.mp4") if t["control"] else None, "prompt": t["prompt"],
@@ -134,6 +139,7 @@ def run_manual(T, redo):
         else:
             d = ROOT / f"gen/pack/{t['id']}"
             entry = {"id": t["id"], "sig": sig, "secs": round(t["secs"], 3), "len": t["len"], "duration": t["duration"],
+                     "align": t.get("align", "retime"), "trim_anchor": t.get("trim_anchor", "start"),
                      "aspect_ratio": aspect_ratio_label(W, H), "width": W, "height": H, "pack_dir": str(d),
                      "first": str(d / f"first{t['first'].suffix}"), "last": str(d / f"last{t['last'].suffix}"),
                      "refs": [str(d / f"ref_{p.name}") for p in t["refs"]],
